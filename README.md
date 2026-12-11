@@ -40,9 +40,6 @@ A live map for Escape from Tarkov on your second screen.
   Raid Map (it reads the text beside the pointer from the screen, like RatScanner).
 - **Extracts:** named on the map, coloured by whether you can just walk out; Ctrl+Alt+E or the
   exit button points you to the nearest, and in a raid it does so when time runs low.
-- **With the game:** open apps you pick (Steam apps through Steam) when the game starts, and set
-  the main monitor's resolution, Windows scale and AMD Radeon Super Resolution while it runs,
-  put back when it closes.
 - Every language tarkov.dev has.
 
 Map pictures, positions and names come from [tarkov.dev](https://tarkov.dev)'s public data,

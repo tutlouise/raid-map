@@ -4,13 +4,11 @@
 //! game's own log files. Nothing reads or touches the game itself.
 
 mod data;
-mod gamedisplay;
 mod journey;
 mod logs;
 mod pricecheck;
 mod progress;
 mod screens;
-mod withgame;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -49,10 +47,6 @@ struct Settings {
     overlay_auto: Option<bool>,
     /// Start with Windows, hidden until the game starts.
     autostart: Option<bool>,
-    /// Apps to open when the game starts (exe paths).
-    with_game: Option<Vec<String>>,
-    /// The main monitor while the game runs (resolution, scale, AMD Super Resolution).
-    game_display: Option<gamedisplay::Profile>,
     /// Right-click an item in the game to see its price.
     price_check: Option<bool>,
 }
@@ -90,10 +84,6 @@ enum UserEvent {
     Show,
     /// A newer copy being installed asked this one to make way.
     Quit,
-    /// The game started and these apps were opened with it.
-    WithGame(Vec<String>),
-    /// The main monitor's settings now, for the settings page.
-    Display(Value),
     /// Text read around the pointer at a right-click in the game.
     Price(Value),
     Logs(logs::Batch),
@@ -628,38 +618,6 @@ fn main() {
             }
         }
     }
-    // apps that open with the game: watch for the game starting
-    // and the main monitor's game settings, put back when it closes
-    let with_game = Arc::new(std::sync::Mutex::new(settings.with_game.clone().unwrap_or_default()));
-    let game_display = Arc::new(std::sync::Mutex::new(settings.game_display.clone().unwrap_or_default()));
-    {
-        let (apps, disp, p) = (with_game.clone(), game_display.clone(), proxy.clone());
-        let restore_file = config_dir().join("display-restore.json");
-        std::thread::spawn(move || {
-            let mut was = withgame::game_running(&withgame::running());
-            if !was {
-                gamedisplay::restore(&restore_file); // left from a crash or a power cut
-            }
-            loop {
-                let procs = withgame::running();
-                let now = withgame::game_running(&procs);
-                if now && !was {
-                    let profile = disp.lock().map(|d| d.clone()).unwrap_or_default();
-                    let _ = std::fs::create_dir_all(config_dir());
-                    gamedisplay::apply(&profile, &restore_file);
-                    let list = apps.lock().map(|a| a.clone()).unwrap_or_default();
-                    let started = withgame::start_missing(&list, &procs);
-                    if !started.is_empty() && p.send_event(UserEvent::WithGame(started)).is_err() {
-                        break;
-                    }
-                } else if was && !now {
-                    gamedisplay::restore(&restore_file);
-                }
-                was = now;
-                std::thread::sleep(std::time::Duration::from_secs(2));
-            }
-        });
-    }
     // price check on a right-click in the game
     let price_on = Arc::new(std::sync::atomic::AtomicBool::new(settings.price_check.unwrap_or(true)));
     {
@@ -737,11 +695,7 @@ fn main() {
         };
         match event {
             Event::UserEvent(UserEvent::Fix(fix)) => take_fix(&mut live, fix),
-            Event::UserEvent(UserEvent::Display(v)) => push(&webview, "display", &v),
             Event::UserEvent(UserEvent::Price(v)) => push(&webview, "price", &v),
-            Event::UserEvent(UserEvent::WithGame(names)) => {
-                push(&webview, "toast", &json!(format!("Opened {}", names.join(", "))));
-            }
             Event::UserEvent(UserEvent::Quit) => {
                 settings.save();
                 *control_flow = ControlFlow::Exit;
@@ -876,8 +830,6 @@ fn main() {
                             "overlay": { "shown": overlay_shown, "locked": locked },
                             "overlayAuto": settings.overlay_auto.unwrap_or(false),
                             "autostart": settings.autostart.unwrap_or(true),
-                            "withGame": settings.with_game.clone().unwrap_or_default(),
-                            "gameDisplay": settings.game_display.clone().unwrap_or_default(),
                             "priceCheck": settings.price_check.unwrap_or(true),
                         });
                         push(target, "init", &state);
@@ -946,36 +898,10 @@ fn main() {
                         settings.save();
                         *control_flow = ControlFlow::Exit;
                     }
-                    "apps" if who == Who::Main => {
-                        let apps: Vec<Value> = withgame::windowed_apps().into_iter().map(|(p, n)| json!([p, n])).collect();
-                        push(&webview, "apps", &json!(apps));
-                    }
-                    "withGame" if who == Who::Main => {
-                        let list: Vec<String> = msg["apps"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
-                        if let Ok(mut a) = with_game.lock() {
-                            *a = list.clone();
-                        }
-                        settings.with_game = Some(list);
-                        settings.save();
-                    }
-                    "display" if who == Who::Main => {
-                        let p = proxy.clone();
-                        std::thread::spawn(move || {
-                            let _ = p.send_event(UserEvent::Display(gamedisplay::now()));
-                        });
-                    }
                     "priceCheck" if who == Who::Main => {
                         let on = msg["on"].as_bool().unwrap_or(true);
                         price_on.store(on, std::sync::atomic::Ordering::Relaxed);
                         settings.price_check = Some(on);
-                        settings.save();
-                    }
-                    "gameDisplay" if who == Who::Main => {
-                        let prof: gamedisplay::Profile = serde_json::from_value(msg["profile"].clone()).unwrap_or_default();
-                        if let Ok(mut d) = game_display.lock() {
-                            *d = prof.clone();
-                        }
-                        settings.game_display = Some(prof);
                         settings.save();
                     }
                     "uninstall" => {

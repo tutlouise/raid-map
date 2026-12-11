@@ -114,8 +114,6 @@ window.RM = {
             case "journey": S.journey = d; return renderJournal();
             case "ui": return onUiPush(d);
             case "toast": return toast(d);
-            case "apps": return renderWithGame(d);
-            case "display": return renderDisplayNow(d);
             case "price": return onPriceRead(d);
         }
     },
@@ -147,12 +145,6 @@ function onInit(d) {
         $("#overlayAuto").checked = d.overlayAuto === true;
         $("#autostart").checked = d.autostart !== false;
         $("#priceCheck").checked = d.priceCheck !== false;
-        S.withGame = d.withGame || [];
-        renderWithGame();
-        const g = d.gameDisplay || {};
-        $("#gdRes").value = g.width && g.height ? `${g.width}x${g.height}` : "";
-        $("#gdScale").value = g.scale ? String(g.scale) : "";
-        $("#gdRsr").value = g.rsr === true ? "on" : g.rsr === false ? "off" : "";
     }
     applyPrefsToUI();
     onOverlay(S.overlay);
@@ -2182,33 +2174,6 @@ async function onPriceRead(lines) {
     S.priceTimer = setTimeout(() => box.classList.add("hidden"), 30000);
 }
 
-function renderDisplayNow(d) {
-    const parts = [d.width && `${d.width}×${d.height}${d.hz ? ` ${d.hz} Hz` : ""}`, d.scale && `${d.scale}%`, d.rsr === true ? "Super Resolution on" : d.rsr === false ? "Super Resolution off" : ""];
-    $("#gdNow").textContent = "Now: " + parts.filter(Boolean).join(" · ");
-}
-
-function saveGameDisplay() {
-    const [w, h] = ($("#gdRes").value || "x").split("x").map(Number);
-    const rsr = $("#gdRsr").value;
-    const profile = { width: w || null, height: h || null, scale: Number($("#gdScale").value) || null, rsr: rsr === "on" ? true : rsr === "off" ? false : null };
-    send({ cmd: "gameDisplay", profile });
-}
-
-// Settings › Open with the game: the apps listed, and the open apps to add from.
-function renderWithGame(open) {
-    const box = $("#withGame");
-    if (!box) return;
-    if (open) S.openApps = open;
-    const name = (p) => p.split("\\").pop().replace(/\.exe$/i, "");
-    const rows = (S.withGame || []).map((p, i) => `<div class="wg"><span>${esc(name(p))}</span><button class="x" data-wg-rm="${i}">×</button></div>`).join("");
-    const choices = (S.openApps || []).filter(([p]) => !(S.withGame || []).some((x) => x.toLowerCase() === p.toLowerCase()));
-    box.innerHTML =
-        rows +
-        (S.openApps
-            ? `<div class="chips">${choices.map(([p, n]) => `<button data-wg-add="${esc(p)}">+ ${esc(n)}</button>`).join("") || '<span class="empty">No other apps open</span>'}</div>`
-            : `<button class="mini" data-wg-list="1">Add an open app</button>`);
-}
-
 function savePrefs() {
     if (OVERLAY) return;
     clearTimeout(prefsTimer);
@@ -2236,7 +2201,6 @@ function applyPrefsToUI() {
 }
 
 function showTab(tab) {
-    if (tab === "settings") send({ cmd: "display" });
     S.prefs.tab = tab;
     for (const b of $$(".tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
     for (const s of $$(".tab")) s.classList.toggle("on", s.id === `tab-${tab}`);
@@ -2520,20 +2484,10 @@ function wire() {
     $("#overlayAuto").addEventListener("change", (e) => send({ cmd: "overlayAuto", on: e.target.checked }));
     $("#autostart").addEventListener("change", (e) => send({ cmd: "autostart", on: e.target.checked }));
     $("#priceCheck").addEventListener("change", (e) => send({ cmd: "priceCheck", on: e.target.checked }));
-    for (const id of ["#gdRes", "#gdScale", "#gdRsr"]) $(id).addEventListener("change", saveGameDisplay);
     $("#priceCard").addEventListener("click", (e) => {
         const box = $("#priceCard");
         if (e.target.closest("[data-close]")) return box.classList.add("hidden");
         if (box.dataset.item) openItem(box.dataset.item);
-    });
-    $("#withGame").addEventListener("click", (e) => {
-        const b = e.target.closest("button");
-        if (!b) return;
-        if (b.dataset.wgList) return send({ cmd: "apps" });
-        if (b.dataset.wgAdd) S.withGame = [...(S.withGame || []), b.dataset.wgAdd];
-        if (b.dataset.wgRm) S.withGame = S.withGame.filter((_, i) => i !== Number(b.dataset.wgRm));
-        send({ cmd: "withGame", apps: S.withGame });
-        renderWithGame();
     });
     $("#quit").addEventListener("click", () => send({ cmd: "quit" }));
     $("#uninstall").addEventListener("click", (e) => {

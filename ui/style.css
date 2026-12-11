@@ -256,9 +256,6 @@ button.wide:hover { background: var(--s1); }
 .val.top img { border-color: var(--yellow); box-shadow: 0 0 8px var(--yellow); }
 .val.top b { background: var(--yellow); }
 .xrow .vi { width: 26px; height: 26px; object-fit: contain; flex: none; }
-#withGame { display: flex; flex-direction: column; gap: 4px; }
-#withGame .wg { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; background: var(--base); border: 1px solid var(--s0); border-radius: 8px; }
-#withGame .x { background: none; border: 0; color: var(--ov1); font-size: 16px; }
 #uninstall { color: var(--red); }
 
 /* ---- 0.6 plan ---- */

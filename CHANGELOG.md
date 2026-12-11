@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.0 (2026-12-10)
+
+- Removed Open with the game and While the game runs: Raid Map no longer starts other apps or
+  changes the monitor. A launch script you give Steam does that better (it runs only while the
+  game does).
+
 ## 0.8.0 (2026-12-10)
 
 Price check and extracts that take you out.

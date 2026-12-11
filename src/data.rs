@@ -135,6 +135,19 @@ fn obj(v: &Value) -> Map<String, Value> {
     v.as_object().cloned().unwrap_or_default()
 }
 
+/// Keeps the item fields the app shows; the full list holds images, properties and trader
+/// offers for ~6000 items and would sit in memory for nothing.
+fn slim_items(v: &Value) -> Map<String, Value> {
+    const KEEP: [&str; 7] = ["width", "height", "types", "wikiLink", "basePrice", "lastLowPrice", "avg24hPrice"];
+    v.as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(id, it)| (id.clone(), Value::Object(KEEP.iter().map(|k| (k.to_string(), it[*k].clone())).collect())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn round2(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
@@ -229,7 +242,7 @@ impl Data {
             quest_items: obj(&tasks_data["questItems"]),
             traders: obj(&raw["traders"]["data"]),
             hideout: raw.get("hideout").map(|h| obj(&h["data"])).unwrap_or_default(),
-            items: raw.get("items").map(|i| obj(&i["data"]["items"])).unwrap_or_default(),
+            items: raw.get("items").map(|i| slim_items(&i["data"]["items"])).unwrap_or_default(),
             tr,
             defs,
             def_for,
@@ -240,6 +253,13 @@ impl Data {
     fn t(&self, key: &Value) -> String {
         let k = key.as_str().unwrap_or_default();
         self.tr.get(k).cloned().unwrap_or_else(|| k.to_string())
+    }
+
+    /// What an item sells for: the flea's 24 h average, else its last low, else its base value.
+    fn price(&self, id: &str) -> Option<i64> {
+        let i = self.items.get(id)?;
+        let pos = |k: &str| i[k].as_i64().filter(|p| *p > 0);
+        pos("avg24hPrice").or_else(|| pos("lastLowPrice")).or_else(|| pos("basePrice"))
     }
 
     fn item_name(&self, id: &str) -> (String, String) {
@@ -351,8 +371,7 @@ impl Data {
             .into_iter()
             .map(|id| {
                 let (n, s) = self.item_name(&id);
-                let price = self.items.get(&id).map(|i| i["avg24hPrice"].as_i64().filter(|p| *p > 0).or(i["basePrice"].as_i64())).unwrap_or(None);
-                (id, json!([n, s, price]))
+                (id.clone(), json!([n, s, self.price(&id)]))
             })
             .collect();
         json!({ "mode": self.mode, "maps": maps, "traders": traders, "tasks": tasks, "hideout": hideout, "items": items, "defs": self.defs })
@@ -569,7 +588,7 @@ impl Data {
             .into_iter()
             .map(|id| {
                 let (n, s) = self.item_name(&id);
-                (id, json!([n, s]))
+                (id.clone(), json!([n, s, self.price(&id)]))
             })
             .collect();
         Some(json!({
@@ -654,7 +673,7 @@ mod tests {
         let quests = m["quests"].as_array().unwrap();
         assert_eq!(quests.iter().filter(|q| q["kind"] == "visit").count(), 1);
         assert_eq!(quests.iter().filter(|q| q["kind"] == "questItem").count(), 2);
-        assert_eq!(m["items"]["q1"], json!(["Blue folder", "Folder"]));
+        assert_eq!(m["items"]["q1"], json!(["Blue folder", "Folder", null]));
     }
 
     #[test]
@@ -663,8 +682,8 @@ mod tests {
         assert_eq!(m["extracts"][0]["name"], "Gate 3");
         assert_eq!(m["extracts"][0]["p"], json!([1.23, 2.0, 3.0]));
         assert_eq!(m["extracts"][0]["switches"][0], "Power lever");
-        assert_eq!(m["items"]["k1"], json!(["Factory exit key", "Exit"]));
-        assert_eq!(m["items"]["i1"], json!(["Bolts", "Bolts"]));
+        assert_eq!(m["items"]["k1"], json!(["Factory exit key", "Exit", null]));
+        assert_eq!(m["items"]["i1"], json!(["Bolts", "Bolts", null]));
         assert_eq!(m["containers"][0]["name"], "Jacket");
         assert_eq!(m["spawns"].as_array().unwrap().len(), 1);
     }

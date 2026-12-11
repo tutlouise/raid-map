@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.0 (2026-12-10)
+
+Stays on your second monitor, easier to use.
+
+- Nothing shows on the main monitor: the window keeps to another monitor (a saved place on the
+  main one is dropped) and the overlay no longer shows by itself (Settings › Overlay during raids).
+- Map tab: extracts sorted by distance from you with what they need, click one to target it.
+- Loose loot coloured by its best item (30k+ orange, 100k+ gold), an All / 30k+ / 100k+ filter,
+  loot popups sorted by price with prices. Containers filter by type.
+- Right-click the map: distance from you, Target here, Add pin. A metre scale.
+- Quests: traders as one compact row of faces with active-quest counts.
+- Hideout: stations you can build first, finished ones folded at the bottom; a station no longer
+  lists itself as its own requirement.
+- `/` or Ctrl+F searches the tab you're on.
+- Extract costs in roubles read 20k ₽, not 20000× RUB.
+- Uses about half the memory (keeps only the item fields it shows).
+
 ## 0.3.0 (2026-12-10)
 
 Runs by itself.

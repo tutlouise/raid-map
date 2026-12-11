@@ -285,6 +285,11 @@ fn build_webview(
         .expect("webview")
 }
 
+/// A build under target\ is a test copy, not the installed app.
+fn is_dev() -> bool {
+    std::env::current_exe().is_ok_and(|e| e.components().any(|c| c.as_os_str() == "target"))
+}
+
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Puts this exe in (or takes it out of) the per-user Run key, started with --background.
@@ -292,7 +297,7 @@ fn set_autostart(on: bool) {
     let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN_KEY) else { return };
     if on {
         if let Ok(exe) = std::env::current_exe() {
-            if exe.components().any(|c| c.as_os_str() == "target") {
+            if is_dev() {
                 return; // a build being tested, not the installed copy
             }
             let _ = key.set_value("Raid Map", &format!("\"{}\" --background", exe.display()));
@@ -306,7 +311,9 @@ fn set_autostart(on: bool) {
 fn single_instance(proxy: EventLoopProxy<UserEvent>) -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
-    let name: Vec<u16> = "Local\\RaidMap.Show\0".encode_utf16().collect();
+    // a build under target\ is a test copy: it must not wake (or be blocked by) the installed one
+    let dev = is_dev();
+    let name: Vec<u16> = if dev { "Local\\RaidMap.Show.dev\0" } else { "Local\\RaidMap.Show\0" }.encode_utf16().collect();
     // SAFETY: a named auto-reset event; the name is NUL-terminated UTF-16.
     let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
     if handle.is_null() {
@@ -346,6 +353,20 @@ fn main() {
     let mut wb = WindowBuilder::new().with_title("Raid Map").with_window_icon(icon()).with_min_inner_size(PhysicalSize::new(420, 360));
     let monitors: Vec<_> = event_loop.available_monitors().collect();
     let primary = event_loop.primary_monitor();
+    // never on the main monitor when there is another: a saved place there is dropped
+    let on_primary = |x: i32, y: i32| {
+        primary.as_ref().is_some_and(|p| {
+            let (pos, size) = (p.position(), p.size());
+            x >= pos.x && y >= pos.y && x < pos.x + size.width as i32 && y < pos.y + size.height as i32
+        })
+    };
+    let has_second = monitors.iter().any(|m| Some(m.name()) != primary.as_ref().map(|p| p.name()));
+    if let Some([x, y, w, h]) = settings.window {
+        if has_second && on_primary(x + w / 2, y + h / 2) {
+            settings.window = None;
+            settings.maximized = None;
+        }
+    }
     if let Some([x, y, w, h]) = settings.window {
         wb = wb.with_position(PhysicalPosition::new(x, y)).with_inner_size(PhysicalSize::new(w.max(420) as u32, h.max(360) as u32));
     } else {
@@ -388,7 +409,9 @@ fn main() {
     let mut locked = settings.overlay_locked.unwrap_or(true);
     let _ = overlay.set_ignore_cursor_events(locked);
 
-    let mut web_context = WebContext::new(Some(cache_dir().join("webview")));
+    // a test copy gets its own browser folder: two copies can't share one with different options
+    let dev = is_dev();
+    let mut web_context = WebContext::new(Some(cache_dir().join(if dev { "webview-dev" } else { "webview" })));
     let webview = build_webview(&window, &mut web_context, store.clone(), proxy.clone(), Who::Main);
     let overlay_view = build_webview(&overlay, &mut web_context, store.clone(), proxy.clone(), Who::Overlay);
     let mut overlay_shown = false;
@@ -511,7 +534,7 @@ fn main() {
                         logs::LogEvent::RaidStarted { at } => {
                             live.raid["state"] = json!("raid");
                             live.raid["started"] = json!(at);
-                            if batch.live && settings.overlay_auto.unwrap_or(true) && !overlay_shown {
+                            if batch.live && settings.overlay_auto.unwrap_or(false) && !overlay_shown {
                                 overlay_shown = true;
                                 overlay_auto_shown = true;
                                 overlay.set_visible(true);
@@ -603,7 +626,7 @@ fn main() {
                             "onTop": settings.on_top.unwrap_or(false), "ui": settings.ui, "raid": live.raid,
                             "state": { "regular": load_state("regular"), "pve": load_state("pve") },
                             "overlay": { "shown": overlay_shown, "locked": locked },
-                            "overlayAuto": settings.overlay_auto.unwrap_or(true),
+                            "overlayAuto": settings.overlay_auto.unwrap_or(false),
                             "autostart": settings.autostart.unwrap_or(true),
                         });
                         push(target, "init", &state);

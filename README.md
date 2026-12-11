@@ -26,7 +26,7 @@ A live map for Escape from Tarkov on your second screen.
 - **Journal:** every raid from the logs with its map, length and quest messages; Kappa and quest
   progress. A summary after each raid asks about objectives the game doesn't report.
 - **In raid:** a raid timer, an overlay that shows the map, the target and the nearest
-  objectives over the game without taking focus. It shows itself when a raid starts. Hotkeys
+  objectives over the game without taking focus (off unless you turn it on). Hotkeys
   (Settings lists them; another app holding one moves it to a free key): overlay, move overlay,
   zoom, next objective. Spots you've looted can be marked cleared; right-click the map for a pin.
 - **Automatic:** starts with Windows and opens with the game, positions the game logs move you
@@ -39,7 +39,7 @@ cached on disk so the map also works offline.
 
 ## Use
 
-1. Start `raid-map.exe`. The first start puts it on your second monitor.
+1. Start `raid-map.exe`. It keeps to your second monitor and never shows on the main one.
 2. Play. Press Print Screen (or whatever Settings › Controls › Make screenshot is bound to) when
    you want to see where you are.
 3. Set your built hideout levels in Hideout once (the game logs nothing about them).

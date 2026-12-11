@@ -76,7 +76,7 @@ const DEFAULT_PREFS = {
         switches: true, bosses: true, hazards: true, weapons: false, loose: false, containers: false, spawns: false, labels: true,
     },
     questFilter: "active", traders: [], style: "svg", panel: true, follow: true, autoMap: true, hideDone: true, tab: "quests", lastMap: null,
-    level: null, faction: "Auto", lang: "en", autoTarget: true, spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
+    level: null, faction: "Auto", lang: "en", autoTarget: true, lootMin: 0, containerTypes: [], spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
 };
 
 const blankState = () => ({ objs: {}, prog: {}, cleared: {}, pins: {}, hideout: {}, have: {}, target: null });
@@ -136,7 +136,7 @@ function onInit(d) {
     if (d.map) noteGameMap(d.map);
     if (!OVERLAY) {
         $("#onTop").checked = !!d.onTop;
-        $("#overlayAuto").checked = d.overlayAuto !== false;
+        $("#overlayAuto").checked = d.overlayAuto === true;
         $("#autostart").checked = d.autostart !== false;
     }
     applyPrefsToUI();
@@ -375,7 +375,10 @@ function onFix(f, isNew) {
     }
     renderTarget();
     if (OVERLAY) renderOverlayList();
-    else if (S.selTask || S.prefs.tab === "quests") renderQuests();
+    else {
+        if (S.selTask || S.prefs.tab === "quests") renderQuests();
+        if (S.prefs.tab === "layers") renderExtracts();
+    }
 }
 
 // Ticks visit objectives whose zone you are standing in.
@@ -591,7 +594,11 @@ function buildMap() {
     drawLabels();
     for (const [k] of LAYERS) if (S.prefs.layers[k]) S.groups[k].addTo(map);
     map.on("zoomend", scaleLabels);
-    if (!OVERLAY) map.on("contextmenu", newPin);
+    if (!OVERLAY) {
+        map.on("contextmenu", mapMenu);
+        map.on("movestart", closeMenu);
+        L.control.scale({ imperial: false, position: "bottomright", maxWidth: 140 }).addTo(map);
+    }
     scaleLabels();
     renderFloors();
     applyFloor();
@@ -617,7 +624,8 @@ const itemPrice = (id) => (S.overview && S.overview.items[id] ? S.overview.items
 const rub = (n) => (n == null ? "" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M ₽` : n >= 1e3 ? `${Math.round(n / 1e3)}k ₽` : `${n} ₽`);
 
 function itemTile(id, match) {
-    return `<div class="${match ? "match" : ""}" data-item="${id}"><img loading="lazy" src="${itemIcon(id)}" alt="">${esc(itemShort(id))}</div>`;
+    const v = itemValue(id);
+    return `<div class="${match ? "match" : ""} ${v >= 100000 ? "v2" : v >= 30000 ? "v1" : ""}" data-item="${id}"><img loading="lazy" src="${itemIcon(id)}" alt="">${esc(itemShort(id))}${v ? `<small>${rub(v)}</small>` : ""}</div>`;
 }
 
 function drawStatic() {
@@ -628,7 +636,7 @@ function drawStatic() {
         const cls = k === "extPmc" ? "ext-pmc" : k === "extScav" ? "ext-scav" : "ext-shared";
         const color = k === "extPmc" ? "#a6e3a1" : k === "extScav" ? "#89dceb" : "#94e2d5";
         const needs = e.switches && e.switches.length ? `<div>Needs: ${e.switches.map(esc).join(", ")}</div>` : "";
-        const pay = e.item ? `<div>Pay: ${e.count || 1}× ${esc(itemName(e.item))}</div>` : "";
+        const pay = e.item ? `<div>Pay: ${MONEY[e.item] ? rub(e.count || 0).replace(" ₽", "") + " " + MONEY[e.item] : `${e.count || 1}× ${esc(itemName(e.item))}`}</div>` : "";
         const pop = () => targetable(`<div class="pop"><h4>${esc(e.name)}</h4><div class="sub">${esc(e.faction === "shared" ? "PMC and Scav" : e.faction.toUpperCase())} extract</div>${needs}${pay}</div>`, { p: e.p, label: e.name });
         addOutline(G[k], e.outline, color);
         addMarker(G[k], e.p, cls, "door", 22, pop, { top: e.top, bottom: e.bottom });
@@ -665,13 +673,35 @@ function drawStatic() {
         if (!(s.sides || []).some((x) => x === "pmc" || x === "all") || !(s.cats || []).includes("player")) continue;
         addDot(G.spawns, s.p, "#a6e3a1", 3.5, `<div class="pop"><h4>PMC spawn</h4></div>`);
     }
+    drawLoot();
+}
+
+const itemValue = (id) => (S.data && S.data.items[id] && S.data.items[id][2]) || 0;
+const bestValue = (l) => l.items.reduce((m, id) => Math.max(m, itemValue(id)), 0);
+
+// Loose loot coloured by the best item that can spawn there; containers by the types you pick.
+function drawLoot() {
+    const d = S.data;
+    const G = S.groups;
+    G.loose.clearLayers();
+    G.containers.clearLayers();
+    S.dimmables = S.dimmables.filter((r) => !r.loot);
+    for (const [k, r] of S.dots) if (r.loot) S.dots.delete(k);
+    const types = S.prefs.containerTypes || [];
     for (const c of d.containers) {
+        if (types.length && !types.includes(c.name)) continue;
         const key = spotKey("c", c.p);
-        addDot(G.containers, c.p, "#9399b2", 3, () => clearButton(el(`<div class="pop"><h4>${esc(c.name)}</h4></div>`), key), key);
+        const ref = addDot(G.containers, c.p, "#9399b2", 3.2, () => clearButton(el(`<div class="pop"><h4>${esc(c.name)}</h4></div>`), key), key)._dimRef;
+        ref.loot = true;
     }
+    const min = S.prefs.lootMin || 0;
     for (const l of d.loose) {
+        const best = bestValue(l);
+        if (best < min) continue;
+        const tier = best >= 100000 ? 2 : best >= 30000 ? 1 : 0;
         const key = spotKey("l", l.p);
-        addDot(G.loose, l.p, "#f5c2e7", 3.5, () => clearButton(lootPopup(l), key), key);
+        const ref = addDot(G.loose, l.p, ["#f5c2e7", "#fab387", "#f9e2af"][tier], [3.2, 4.6, 6][tier], () => clearButton(lootPopup(l), key), key)._dimRef;
+        ref.loot = true;
     }
 }
 
@@ -689,8 +719,9 @@ function targetable(html, t) {
 
 function lootPopup(l, q = S.itemQuery) {
     const ql = q.toLowerCase();
-    const items = [...l.items].sort((a, b) => (matchItem(b, ql) ? 1 : 0) - (matchItem(a, ql) ? 1 : 0));
-    const div = el(`<div class="pop"><h4>Loose loot</h4><div class="sub">${l.items.length} possible item${l.items.length === 1 ? "" : "s"}</div><div class="items">${items
+    const items = [...l.items].sort((a, b) => (matchItem(b, ql) ? 1 : 0) - (matchItem(a, ql) ? 1 : 0) || itemValue(b) - itemValue(a));
+    const best = bestValue(l);
+    const div = el(`<div class="pop"><h4>Loose loot</h4><div class="sub">${l.items.length} possible item${l.items.length === 1 ? "" : "s"}${best ? ` · up to ${rub(best)}` : ""}</div><div class="items">${items
         .slice(0, 60)
         .map((id) => itemTile(id, ql && matchItem(id, ql)))
         .join("")}</div></div>`);
@@ -741,6 +772,30 @@ function scaleLabels() {
 }
 
 /* ---------- pins ---------- */
+
+// Right-click on the map: distance from you, target here, or a pin.
+function mapMenu(e) {
+    closeMenu();
+    const [x, z] = Geo.unpos(e.latlng);
+    const f = fixHere();
+    const p = [x, f ? f.p[1] : 0, z];
+    const m = document.createElement("div");
+    m.className = "menu";
+    const head = f ? `<div class="mh">${Math.round(Geo.dist(f.p, p))} m from you</div>` : "";
+    m.innerHTML = `${head}<button data-a="target">Target here</button><button data-a="pin">Add pin</button>`;
+    document.body.appendChild(m);
+    const ev = e.originalEvent;
+    const r = m.getBoundingClientRect();
+    m.style.left = `${Math.min(ev.clientX, innerWidth - r.width - 8)}px`;
+    m.style.top = `${Math.min(ev.clientY, innerHeight - r.height - 8)}px`;
+    m.addEventListener("click", (c) => {
+        const a = c.target.dataset.a;
+        if (a === "target") setTarget({ map: S.mapId, p: p.map((v) => Math.round(v * 100) / 100), label: "Map point" }, true);
+        if (a === "pin") newPin(e);
+        if (a) closeMenu();
+    });
+    setTimeout(() => document.addEventListener("click", closeMenu, { once: true }), 0);
+}
 
 function newPin(e) {
     const [x, z] = Geo.unpos(e.latlng);
@@ -989,7 +1044,11 @@ function renderTraders() {
     const used = new Set(S.overview.tasks.map((t) => t.trader));
     const traders = Object.entries(S.overview.traders).filter(([id]) => used.has(id));
     box.innerHTML = traders
-        .map(([id, t]) => `<button data-id="${id}" class="${S.prefs.traders.includes(id) ? "on" : S.prefs.traders.length ? "dim" : ""}"><img src="${esc(t.image || "")}" alt="">${esc(t.name)}</button>`)
+        .map(([id, t]) => {
+            const on = S.prefs.traders.includes(id);
+            const n = S.overview.tasks.filter((q) => q.trader === id && taskState(q.id) === "active").length;
+            return `<button data-id="${id}" class="${on ? "on" : S.prefs.traders.length ? "dim" : ""}" aria-label="${esc(t.name)}"><img src="${esc(t.image || "")}" alt="">${on ? `<span>${esc(t.name)}</span>` : ""}${n ? `<i>${n}</i>` : ""}</button>`;
+        })
         .join("");
 }
 
@@ -1323,10 +1382,49 @@ function renderLayers() {
     renderClearedCount();
     renderBosses();
     renderKeys();
+    renderExtracts();
+    renderLootControls();
 }
 
 function renderClearedCount() {
     $("#clearedCount").textContent = Object.keys(S.st.cleared[S.mapId] || {}).length;
+}
+
+function renderExtracts() {
+    const box = $("#extractList");
+    if (!box || !S.data) return;
+    const f = fixHere();
+    const scav = S.prefs.layers.extScav;
+    const list = S.data.extracts
+        .filter((e) => e.faction !== "scav" || scav)
+        .map((e) => ({ e, d: f ? Geo.dist(f.p, e.p) : null }))
+        .sort((a, b) => (a.d ?? 0) - (b.d ?? 0) || a.e.name.localeCompare(b.e.name));
+    const cls = (e) => (e.faction === "pmc" ? "pmc" : e.faction === "scav" ? "scav" : "shared");
+    const tgt = S.st.target;
+    box.innerHTML = list.length
+        ? `<div class="dh">Extracts · ${list.length}</div>` +
+          list
+              .map(({ e, d }) => {
+                  const need = [...(e.switches || []), e.item ? (MONEY[e.item] ? rub(e.count || 0).replace(" ₽", "") + " " + MONEY[e.item] : `${e.count || 1}× ${itemShort(e.item) || itemName(e.item)}`) : ""].filter(Boolean).join(" · ");
+                  const on = tgt && tgt.p[0] === e.p[0] && tgt.p[2] === e.p[2];
+                  return `<div class="xrow ${on ? "on" : ""}" data-x="${S.data.extracts.indexOf(e)}"><span class="xd ${cls(e)}"></span><div class="nn"><span>${esc(e.name)}</span>${need ? `<small>${esc(need)}</small>` : ""}</div>${d !== null ? `<b>${Math.round(d)} m</b>` : ""}</div>`;
+              })
+              .join("")
+        : "";
+}
+
+function renderLootControls() {
+    const v = S.prefs.lootMin || 0;
+    $("#lootValue").innerHTML = [[0, "All loot"], [30000, "30k+"], [100000, "100k+"]].map(([n, l]) => `<button data-min="${n}" class="${v === n ? "on" : ""}">${l}</button>`).join("");
+    const counts = new Map();
+    for (const c of (S.data && S.data.containers) || []) counts.set(c.name, (counts.get(c.name) || 0) + 1);
+    const picked = S.prefs.containerTypes || [];
+    $("#containerTypes").innerHTML = S.prefs.layers.containers
+        ? [...counts.entries()]
+              .sort((a, b) => b[1] - a[1])
+              .map(([n, c]) => `<button data-ct="${esc(n)}" class="${picked.includes(n) ? "on" : picked.length ? "dim" : ""}">${esc(n)} <b>${c}</b></button>`)
+              .join("")
+        : "";
 }
 
 function renderKeys() {
@@ -1527,16 +1625,22 @@ function renderHideout() {
     };
     const total = stations.reduce((a, s) => a + max(s), 0);
     const have = stations.reduce((a, s) => a + Math.min(max(s), built[s.id] || 0), 0);
+    const rank = (s) => ((built[s.id] || 0) >= max(s) ? 2 : ready(s) ? 0 : 1);
+    stations.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name));
+    const maxed = stations.filter((s) => rank(s) === 2);
     $("#hideoutList").innerHTML =
-        `<div class="prog big"><i style="width:${total ? (100 * have) / total : 0}%"></i></div><div class="dl">${have} of ${total} levels built</div>` +
+        `<div class="prog big"><i style="width:${total ? (100 * have) / total : 0}%"></i></div><div class="dl">${have} of ${total} levels built${
+            stations.some((s) => ready(s)) ? ` · ${stations.filter((s) => ready(s)).length} ready to build` : ""
+        }</div>` +
         stations
+            .filter((s) => rank(s) < 2)
             .map((s) => {
                 const lv = built[s.id] || 0;
                 const next = s.levels.find((l) => l.level === lv + 1);
                 let body = "";
                 if (next) {
                     const reqs = [
-                        ...next.stations.map(([sid, l]) => `<span class="${(built[sid] || 0) >= l ? "ok" : "no"}">${esc((S.stationById[sid] || {}).name || "")} ${l}</span>`),
+                        ...next.stations.filter(([sid]) => sid !== s.id).map(([sid, l]) => `<span class="${(built[sid] || 0) >= l ? "ok" : "no"}">${esc((S.stationById[sid] || {}).name || "")} ${l}</span>`),
                         ...next.traders.map(([tid, l]) => `<span>${esc((S.overview.traders[tid] || {}).name || "")} LL${l}</span>`),
                         ...next.skills.map(([n, l]) => `<span>${esc(n)} ${l}</span>`),
                         next.time ? `<span>${Math.round((next.time / 3600) * 10) / 10} h</span>` : "",
@@ -1549,11 +1653,14 @@ function renderHideout() {
                         })
                         .join("")}</div>`;
                 }
-                return `<div class="station ${ready(s) ? "ready" : ""}"><div class="top"><span class="name">${esc(s.name)}</span><span class="step"><button data-st="${s.id}" data-d="-1">−</button><b>${lv}/${max(s)}</b><button data-st="${s.id}" data-d="1">+</button></span></div>${
+                return `<div class="station ${ready(s) ? "ready" : ""}"><div class="top"><span class="name">${esc(s.name)}${ready(s) ? ' <span class="pill done">Ready</span>' : ""}</span><span class="step"><button data-st="${s.id}" data-d="-1">−</button><b>${lv}/${max(s)}</b><button data-st="${s.id}" data-d="1">+</button></span></div>${
                     next ? body : '<div class="dl">Max level</div>'
                 }</div>`;
             })
-            .join("");
+            .join("") +
+        (maxed.length
+            ? `<div class="dh">Done</div><div class="maxed">${maxed.map((s) => `<span>${esc(s.name)} <button data-st="${s.id}" data-d="-1">−</button></span>`).join("")}</div>`
+            : "");
 }
 
 /* ---------- journal ---------- */
@@ -1670,10 +1777,17 @@ function renderOverlayList() {
     }
     rows.sort((a, b) => (a.d ?? 0) - (b.d ?? 0));
     const tgt = S.st.target && S.st.target.obj;
-    $("#ovList").innerHTML = rows
-        .slice(0, 5)
-        .map((r) => `<div class="${r.obj === tgt ? "on" : ""}"><span>${esc(r.text)}</span>${r.d !== null ? `<b>${Math.round(r.d)} m</b>` : ""}</div>`)
-        .join("");
+    let exit = "";
+    if (f && S.data) {
+        const x = S.data.extracts.filter((e) => e.faction !== "scav").map((e) => ({ e, d: Geo.dist(f.p, e.p) })).sort((a, b) => a.d - b.d)[0];
+        if (x) exit = `<div class="exit"><span>${esc(x.e.name)}</span><b>${Math.round(x.d)} m</b></div>`;
+    }
+    $("#ovList").innerHTML =
+        exit +
+        rows
+            .slice(0, 4)
+            .map((r) => `<div class="${r.obj === tgt ? "on" : ""}"><span>${esc(r.text)}</span>${r.d !== null ? `<b>${Math.round(r.d)} m</b>` : ""}</div>`)
+            .join("");
 }
 
 function onHotkey(name) {
@@ -1860,6 +1974,33 @@ function wire() {
         if (name) return selectTask(name.closest(".quest").dataset.id);
         panelClick(e);
     });
+    $("#extractList").addEventListener("click", (e) => {
+        const r = e.target.closest("[data-x]");
+        if (!r) return;
+        const x = S.data.extracts[Number(r.dataset.x)];
+        setTarget({ map: S.mapId, p: x.p, label: x.name });
+        renderExtracts();
+    });
+    $("#lootValue").addEventListener("click", (e) => {
+        const b = e.target.closest("[data-min]");
+        if (!b) return;
+        S.prefs.lootMin = Number(b.dataset.min);
+        savePrefs();
+        if (!S.prefs.layers.loose) toggleLayer("loose", true);
+        if (S.map) drawLoot();
+        renderLayers();
+    });
+    $("#containerTypes").addEventListener("click", (e) => {
+        const b = e.target.closest("[data-ct]");
+        if (!b) return;
+        const list = S.prefs.containerTypes || (S.prefs.containerTypes = []);
+        const i = list.indexOf(b.dataset.ct);
+        if (i >= 0) list.splice(i, 1);
+        else list.push(b.dataset.ct);
+        savePrefs();
+        if (S.map) drawLoot();
+        renderLayers();
+    });
     for (const id of ["#itemDetail", "#neededBox", "#hideoutList", "#journal", "#sheet", "#lookupResults", "#keyList"]) {
         $(id).addEventListener("click", (e) => {
             const st = e.target.closest("[data-st]");
@@ -1966,6 +2107,17 @@ function wire() {
         loadOverview(true);
     });
     document.addEventListener("keydown", (e) => {
+        if (e.key === "/" || (e.ctrlKey && (e.key === "f" || e.key === "F"))) {
+            const box = { quests: "#questSearch", layers: "#itemSearch", items: "#itemLookup" }[S.prefs.tab] || "#questSearch";
+            if (!e.target.matches("input") || e.ctrlKey) {
+                e.preventDefault();
+                if (!S.prefs.panel) $("#panelBtn").click();
+                if (box === "#questSearch" && S.prefs.tab !== "quests") showTab("quests");
+                $(box).focus();
+                $(box).select();
+                return;
+            }
+        }
         if (e.target.matches("input, select")) return;
         if (e.key === "f" || e.key === "F") findMe();
         if (e.key === "n" || e.key === "N") cycleTarget();

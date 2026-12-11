@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Raid Map</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="/vendor/leaflet.css">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="map"></div>
+
+<header id="bar">
+  <div class="group">
+    <select id="mapPick" title=""></select>
+    <button id="modeChip" class="chip"></button>
+  </div>
+  <div class="group" id="statusGroup">
+    <span id="raidChip" class="chip quiet"></span>
+    <span id="fixChip" class="chip quiet"></span>
+  </div>
+  <div class="group right">
+    <button id="findBtn" class="icon" aria-label="Find me"></button>
+    <button id="followBtn" class="icon" aria-label="Follow"></button>
+    <button id="panelBtn" class="icon" aria-label="Panel"></button>
+  </div>
+</header>
+
+<div id="floors"></div>
+<div id="toast"></div>
+
+<aside id="panel">
+  <nav class="tabs">
+    <button data-tab="quests" class="on">Quests</button>
+    <button data-tab="layers">Map</button>
+    <button data-tab="settings">Settings</button>
+  </nav>
+
+  <section id="tab-quests" class="tab on">
+    <div class="seg" id="questFilter">
+      <button data-f="active">Active <b></b></button>
+      <button data-f="available">Available <b></b></button>
+      <button data-f="all">All <b></b></button>
+    </div>
+    <div id="traderChips" class="traders"></div>
+    <input id="questSearch" type="search" placeholder="Search quests" autocomplete="off">
+    <div id="questList"></div>
+  </section>
+
+  <section id="tab-layers" class="tab">
+    <input id="itemSearch" type="search" placeholder="Find loot by name" autocomplete="off">
+    <div id="itemHits"></div>
+    <div id="layerList"></div>
+    <div id="styleRow" class="seg small"></div>
+  </section>
+
+  <section id="tab-settings" class="tab">
+    <label class="row"><span>Always on top</span><input type="checkbox" id="onTop"></label>
+    <label class="row"><span>Follow on new screenshot</span><input type="checkbox" id="followPref"></label>
+    <label class="row"><span>Switch map from the game</span><input type="checkbox" id="autoMap"></label>
+    <label class="row"><span>Hide finished quests in All</span><input type="checkbox" id="hideDone"></label>
+    <button id="refreshData" class="wide">Update game data</button>
+    <dl id="paths"></dl>
+    <p class="fine">Map art and data: tarkov.dev. Position: screenshot file names. Quests: the game's logs.</p>
+  </section>
+</aside>
+
+<script src="/vendor/leaflet.js"></script>
+<script src="/geo.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>

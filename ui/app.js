@@ -72,7 +72,7 @@ const LANGS = [
     ["sk", "Slovenčina"], ["tr", "Türkçe"],
 ];
 
-const HOTKEY_NAMES = { overlay: "Overlay", lock: "Move overlay", zoomIn: "Zoom in", zoomOut: "Zoom out", next: "Next objective" };
+const HOTKEY_NAMES = { overlay: "Overlay", lock: "Move overlay", zoomIn: "Zoom in", zoomOut: "Zoom out", next: "Next objective", exit: "Nearest extract" };
 
 const DEFAULT_PREFS = {
     layers: {
@@ -116,6 +116,7 @@ window.RM = {
             case "toast": return toast(d);
             case "apps": return renderWithGame(d);
             case "display": return renderDisplayNow(d);
+            case "price": return onPriceRead(d);
         }
     },
 };
@@ -145,6 +146,7 @@ function onInit(d) {
         $("#onTop").checked = !!d.onTop;
         $("#overlayAuto").checked = d.overlayAuto === true;
         $("#autostart").checked = d.autostart !== false;
+        $("#priceCheck").checked = d.priceCheck !== false;
         S.withGame = d.withGame || [];
         renderWithGame();
         const g = d.gameDisplay || {};
@@ -417,16 +419,23 @@ function autoVisit() {
     }
 }
 
-// Keeps a target on the nearest open objective while you are in a raid.
+// Keeps a target on the nearest open objective while you are in a raid, and on the nearest
+// extract once the raid has under 7 minutes left.
 function autoTarget() {
     if (!S.prefs.autoTarget || !S.data || !S.fix) return;
     if (S.raid.state !== "raid" || !S.gameMap || S.gameMap !== S.mapId) return;
+    const gm = S.mapById && S.mapById[S.gameMap];
+    const c = gm && Logic.raidClock(S.raid, gm.duration, Date.now());
+    if (c && c.left !== null && c.left <= 420) {
+        if (!(S.st.target && S.st.target.exit)) goExtract(true);
+        return;
+    }
     const t = S.st.target;
-    const stale = !t || t.map !== S.mapId || (t.obj && (S.st.objs[t.obj] || !isOpen(t.task)));
+    const stale = !t || t.map !== S.mapId || t.exit || (t.obj && (S.st.objs[t.obj] || !isOpen(t.task)));
     if (!stale) return;
     const next = Logic.nextTarget(openMarks(), S.fix.p, null);
     if (!next) {
-        if (t && t.obj) setTarget(null, true);
+        if (!t || t.obj) goExtract(true); // nothing left to do here: head out
         return;
     }
     const task = S.taskById[next.task];
@@ -653,15 +662,52 @@ function itemTile(id, match) {
     }</div>`;
 }
 
+// What an extract asks of you: switches, a payment, a partner, a flare. None = just walk out.
+function extractNeeds(e) {
+    const n = [...(e.switches || [])];
+    if (e.item) n.push(MONEY[e.item] ? rub(e.count || 0).replace(" ₽", "") + " " + MONEY[e.item] : `${e.count || 1}× ${itemShort(e.item) || itemName(e.item)}`);
+    if (/co-?op/i.test(e.name)) n.push("Co-op with a Scav");
+    if (/flare/i.test(e.name)) n.push("Red flare");
+    return n;
+}
+
+// Extracts a PMC can take, nearest first, the ones that need nothing ahead of the rest.
+function exitsFrom(p) {
+    if (!S.data) return [];
+    return S.data.extracts
+        .filter((e) => e.faction !== "scav")
+        .map((e) => ({ e, d: p ? Geo.dist(p, e.p) : 0, needs: extractNeeds(e) }))
+        .sort((a, b) => (a.needs.length > 0) - (b.needs.length > 0) || a.d - b.d);
+}
+
+// Targets the nearest extract you can walk out of.
+function goExtract(quiet) {
+    if (!S.data) return;
+    if (S.gameMap && S.gameMap !== S.mapId) {
+        if (!quiet) toast("Open the map you're on first");
+        return;
+    }
+    const f = fixHere();
+    const x = exitsFrom(f ? f.p : null)[0];
+    if (!x) return;
+    setTarget({ map: S.mapId, p: x.e.p, label: x.e.name, exit: true }, quiet);
+    if (!OVERLAY && S.prefs.tab === "layers") renderExtracts();
+}
+
 function drawStatic() {
     const d = S.data;
     const G = S.groups;
     for (const e of d.extracts) {
+        const kind = e.faction === "scav" ? "scav" : extractNeeds(e).length ? "cond" : "free";
+        const lbl = L.divIcon({ className: "", html: `<div class="xlabel ${kind}">${esc(e.name)}</div>`, iconSize: [0, 0] });
+        const gk = e.faction === "pmc" ? "extPmc" : e.faction === "scav" ? "extScav" : "extShared";
+        L.marker(Geo.pos(e.p), { icon: lbl, interactive: false, keyboard: false, pane: "labels" }).addTo(G[gk]);
         const k = e.faction === "pmc" ? "extPmc" : e.faction === "scav" ? "extScav" : "extShared";
         const cls = k === "extPmc" ? "ext-pmc" : k === "extScav" ? "ext-scav" : "ext-shared";
         const color = k === "extPmc" ? "#a6e3a1" : k === "extScav" ? "#89dceb" : "#94e2d5";
-        const needs = e.switches && e.switches.length ? `<div>Needs: ${e.switches.map(esc).join(", ")}</div>` : "";
-        const pay = e.item ? `<div>Pay: ${MONEY[e.item] ? rub(e.count || 0).replace(" ₽", "") + " " + MONEY[e.item] : `${e.count || 1}× ${esc(itemName(e.item))}`}</div>` : "";
+        const nd = extractNeeds(e);
+        const needs = nd.length ? `<div>Needs: ${nd.map(esc).join(", ")}</div>` : e.faction !== "scav" ? "<div>Open</div>" : "";
+        const pay = "";
         const pop = () => targetable(`<div class="pop"><h4>${esc(e.name)}</h4><div class="sub">${esc(e.faction === "shared" ? "PMC and Scav" : e.faction.toUpperCase())} extract</div>${needs}${pay}</div>`, { p: e.p, label: e.name });
         addOutline(G[k], e.outline, color);
         addMarker(G[k], e.p, cls, "door", 22, pop, { top: e.top, bottom: e.bottom });
@@ -1610,7 +1656,7 @@ function renderExtracts() {
         ? `<div class="dh">Extracts · ${list.length}</div>` +
           list
               .map(({ e, d }) => {
-                  const need = [...(e.switches || []), e.item ? (MONEY[e.item] ? rub(e.count || 0).replace(" ₽", "") + " " + MONEY[e.item] : `${e.count || 1}× ${itemShort(e.item) || itemName(e.item)}`) : ""].filter(Boolean).join(" · ");
+                  const need = e.faction === "scav" ? "Scav only" : extractNeeds(e).join(" · ") || "Open";
                   const on = tgt && tgt.p[0] === e.p[0] && tgt.p[2] === e.p[2];
                   return `<div class="xrow ${on ? "on" : ""}" data-x="${S.data.extracts.indexOf(e)}"><span class="xd ${cls(e)}"></span><div class="nn"><span>${esc(e.name)}</span>${need ? `<small>${esc(need)}</small>` : ""}</div>${d !== null ? `<b>${Math.round(d)} m</b>` : ""}</div>`;
               })
@@ -2085,7 +2131,7 @@ function renderOverlayList() {
     const tgt = S.st.target && S.st.target.obj;
     let exit = "";
     if (f && S.data) {
-        const x = S.data.extracts.filter((e) => e.faction !== "scav").map((e) => ({ e, d: Geo.dist(f.p, e.p) })).sort((a, b) => a.d - b.d)[0];
+        const x = exitsFrom(f.p)[0];
         if (x) exit = `<div class="exit"><span>${esc(x.e.name)}</span><b>${Math.round(x.d)} m</b></div>`;
     }
     $("#ovList").innerHTML =
@@ -2097,6 +2143,10 @@ function renderOverlayList() {
 }
 
 function onHotkey(name) {
+    if (name === "exit") {
+        if (!OVERLAY) goExtract();
+        return;
+    }
     if (name === "next") {
         if (!OVERLAY) cycleTarget();
         return;
@@ -2110,6 +2160,28 @@ function onHotkey(name) {
 /* ---------- prefs + ui wiring ---------- */
 
 let prefsTimer = null;
+// Price check: the item a right-click in the game read, shown on this screen.
+async function onPriceRead(lines) {
+    if (OVERLAY || !S.overview) return;
+    const id = Logic.findItem(lines, S.overview.items);
+    if (!id) return;
+    const it = await fetch(apiUrl("item", `&id=${encodeURIComponent(id)}`)).then((r) => r.json()).catch(() => null);
+    if (!it) return;
+    const flea = it.avg || it.low || null;
+    const slots = it.size ? (it.size[0] || 1) * (it.size[1] || 1) : 1;
+    const tr = it.trader && it.trader[1] ? it.trader : null;
+    const trader = tr ? (S.overview.traders[tr[0]] || {}).name || "" : "";
+    const need = neededIds().get(id);
+    const box = $("#priceCard");
+    box.innerHTML = `<img src="${itemIcon(id)}" alt=""><div class="nn"><b>${esc(it.name)}</b><span>${flea ? `Flea <b>${rub(flea)}</b>${slots > 1 ? ` · ${rub(Math.round(flea / slots))}/slot` : ""}` : "No flea price"}</span>${
+        tr ? `<span>${esc(trader)} <b>${rub(tr[1])}</b></span>` : ""
+    }${need ? `<em>${need}</em>` : ""}</div><button class="x" data-close="1">×</button>`;
+    box.dataset.item = id;
+    box.classList.remove("hidden");
+    clearTimeout(S.priceTimer);
+    S.priceTimer = setTimeout(() => box.classList.add("hidden"), 30000);
+}
+
 function renderDisplayNow(d) {
     const parts = [d.width && `${d.width}×${d.height}${d.hz ? ` ${d.hz} Hz` : ""}`, d.scale && `${d.scale}%`, d.rsr === true ? "Super Resolution on" : d.rsr === false ? "Super Resolution off" : ""];
     $("#gdNow").textContent = "Now: " + parts.filter(Boolean).join(" · ");
@@ -2238,6 +2310,8 @@ function wire() {
         return;
     }
     $("#findBtn").innerHTML = GLYPH.find;
+    $("#exitBtn").innerHTML = GLYPH.door;
+    $("#exitBtn").addEventListener("click", () => goExtract());
     $("#followBtn").innerHTML = GLYPH.follow;
     $("#panelBtn").innerHTML = GLYPH.panel;
     $("#overlayBtn").innerHTML = GLYPH.overlay;
@@ -2445,7 +2519,13 @@ function wire() {
     });
     $("#overlayAuto").addEventListener("change", (e) => send({ cmd: "overlayAuto", on: e.target.checked }));
     $("#autostart").addEventListener("change", (e) => send({ cmd: "autostart", on: e.target.checked }));
+    $("#priceCheck").addEventListener("change", (e) => send({ cmd: "priceCheck", on: e.target.checked }));
     for (const id of ["#gdRes", "#gdScale", "#gdRsr"]) $(id).addEventListener("change", saveGameDisplay);
+    $("#priceCard").addEventListener("click", (e) => {
+        const box = $("#priceCard");
+        if (e.target.closest("[data-close]")) return box.classList.add("hidden");
+        if (box.dataset.item) openItem(box.dataset.item);
+    });
     $("#withGame").addEventListener("click", (e) => {
         const b = e.target.closest("button");
         if (!b) return;

@@ -7,6 +7,7 @@ mod data;
 mod gamedisplay;
 mod journey;
 mod logs;
+mod pricecheck;
 mod progress;
 mod screens;
 mod withgame;
@@ -52,6 +53,8 @@ struct Settings {
     with_game: Option<Vec<String>>,
     /// The main monitor while the game runs (resolution, scale, AMD Super Resolution).
     game_display: Option<gamedisplay::Profile>,
+    /// Right-click an item in the game to see its price.
+    price_check: Option<bool>,
 }
 
 fn config_dir() -> PathBuf {
@@ -91,6 +94,8 @@ enum UserEvent {
     WithGame(Vec<String>),
     /// The main monitor's settings now, for the settings page.
     Display(Value),
+    /// Text read around the pointer at a right-click in the game.
+    Price(Value),
     Logs(logs::Batch),
     Ipc(Who, String),
     Hotkey(u32),
@@ -264,6 +269,7 @@ fn hotkeys() -> Vec<(&'static str, Vec<(HotKey, &'static str)>)> {
         ("lock", vec![(HotKey::new(ca, Code::KeyL), "Ctrl+Alt+L"), (HotKey::new(cs, Code::KeyL), "Ctrl+Shift+L"), (HotKey::new(ca, Code::KeyK), "Ctrl+Alt+K")]),
         ("zoomIn", vec![(HotKey::new(ca, Code::ArrowUp), "Ctrl+Alt+Up"), (HotKey::new(ca, Code::PageUp), "Ctrl+Alt+PgUp")]),
         ("zoomOut", vec![(HotKey::new(ca, Code::ArrowDown), "Ctrl+Alt+Down"), (HotKey::new(ca, Code::PageDown), "Ctrl+Alt+PgDn")]),
+        ("exit", vec![(HotKey::new(ca, Code::KeyE), "Ctrl+Alt+E"), (HotKey::new(cs, Code::KeyE), "Ctrl+Shift+E"), (HotKey::new(ca, Code::KeyX), "Ctrl+Alt+X")]),
         ("next", vec![(HotKey::new(ca, Code::KeyN), "Ctrl+Alt+N"), (HotKey::new(cs, Code::KeyN), "Ctrl+Shift+N"), (HotKey::new(ca, Code::KeyJ), "Ctrl+Alt+J")]),
     ]
 }
@@ -502,6 +508,13 @@ fn now_ms() -> u64 {
 }
 
 fn main() {
+    // raid-map --read-screen X Y: prints what the price check reads there
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--read-screen") {
+        let n = |k: usize| args.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(0);
+        println!("{}", serde_json::to_string(&pricecheck::read_at(n(1), n(2))).unwrap_or_default());
+        return;
+    }
     if self_install() {
         return;
     }
@@ -647,6 +660,16 @@ fn main() {
             }
         });
     }
+    // price check on a right-click in the game
+    let price_on = Arc::new(std::sync::atomic::AtomicBool::new(settings.price_check.unwrap_or(true)));
+    {
+        let p = proxy.clone();
+        pricecheck::start(price_on.clone(), move |lines| {
+            // the last read, to see what the game showed when a check finds nothing
+            let _ = std::fs::write(cache_dir().join("pricecheck-last.json"), serde_json::to_vec(&lines).unwrap_or_default());
+            let _ = p.send_event(UserEvent::Price(json!(lines)));
+        });
+    }
     let hp = proxy.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
         if e.state() == HotKeyState::Pressed {
@@ -715,6 +738,7 @@ fn main() {
         match event {
             Event::UserEvent(UserEvent::Fix(fix)) => take_fix(&mut live, fix),
             Event::UserEvent(UserEvent::Display(v)) => push(&webview, "display", &v),
+            Event::UserEvent(UserEvent::Price(v)) => push(&webview, "price", &v),
             Event::UserEvent(UserEvent::WithGame(names)) => {
                 push(&webview, "toast", &json!(format!("Opened {}", names.join(", "))));
             }
@@ -854,6 +878,7 @@ fn main() {
                             "autostart": settings.autostart.unwrap_or(true),
                             "withGame": settings.with_game.clone().unwrap_or_default(),
                             "gameDisplay": settings.game_display.clone().unwrap_or_default(),
+                            "priceCheck": settings.price_check.unwrap_or(true),
                         });
                         push(target, "init", &state);
                         let (s2, p, lang) = (store.clone(), proxy.clone(), live.lang.clone());
@@ -938,6 +963,12 @@ fn main() {
                         std::thread::spawn(move || {
                             let _ = p.send_event(UserEvent::Display(gamedisplay::now()));
                         });
+                    }
+                    "priceCheck" if who == Who::Main => {
+                        let on = msg["on"].as_bool().unwrap_or(true);
+                        price_on.store(on, std::sync::atomic::Ordering::Relaxed);
+                        settings.price_check = Some(on);
+                        settings.save();
                     }
                     "gameDisplay" if who == Who::Main => {
                         let prof: gamedisplay::Profile = serde_json::from_value(msg["profile"].clone()).unwrap_or_default();

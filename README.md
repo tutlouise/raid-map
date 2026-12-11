@@ -36,6 +36,10 @@ A live map for Escape from Tarkov on your second screen.
   orders the map's open objectives into a walking route with what to bring.
 - **Valuables:** the richest loose-loot spots on the map with the item and its price; loot your
   quests or hideout still need is ringed green.
+- **Price check:** right-click an item in the game and its flea and best trader price show on
+  Raid Map (it reads the text beside the pointer from the screen, like RatScanner).
+- **Extracts:** named on the map, coloured by whether you can just walk out; Ctrl+Alt+E or the
+  exit button points you to the nearest, and in a raid it does so when time runs low.
 - **With the game:** open apps you pick (Steam apps through Steam) when the game starts, and set
   the main monitor's resolution, Windows scale and AMD Radeon Super Resolution while it runs,
   put back when it closes.

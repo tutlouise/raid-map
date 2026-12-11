@@ -142,7 +142,15 @@ fn slim_items(v: &Value) -> Map<String, Value> {
     v.as_object()
         .map(|m| {
             m.iter()
-                .map(|(id, it)| (id.clone(), Value::Object(KEEP.iter().map(|k| (k.to_string(), it[*k].clone())).collect())))
+                .map(|(id, it)| {
+                    let mut o: Map<String, Value> = KEEP.iter().map(|k| (k.to_string(), it[*k].clone())).collect();
+                    // the trader who pays most: [trader id, roubles]
+                    let best = arr(&it["sellToTrader"]).filter(|s| s["priceRUB"].as_i64().is_some()).max_by_key(|s| s["priceRUB"].as_i64().unwrap_or(0));
+                    if let Some(b) = best {
+                        o.insert("trader".into(), json!([b["trader"], b["priceRUB"]]));
+                    }
+                    (id.clone(), Value::Object(o))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -574,7 +582,7 @@ impl Data {
         json!({
             "id": id, "name": name, "short": short,
             "avg": it.and_then(|i| i["avg24hPrice"].as_i64()), "low": it.and_then(|i| i["lastLowPrice"].as_i64()),
-            "base": it.and_then(|i| i["basePrice"].as_i64()), "wiki": it.map(|i| i["wikiLink"].clone()),
+            "base": it.and_then(|i| i["basePrice"].as_i64()), "wiki": it.map(|i| i["wikiLink"].clone()), "trader": it.map(|i| i["trader"].clone()),
             "size": it.map(|i| json!([i["width"], i["height"]])), "types": it.map(|i| i["types"].clone()),
             "quests": quests, "rewards": rewards, "hideout": hideout, "opens": opens, "loose": loose,
         })

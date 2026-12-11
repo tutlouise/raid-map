@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0 (2026-12-10)
+
+Price check and extracts that take you out.
+
+- Price check: right-click an item in the game (inventory, stash, trader) and its price shows on
+  Raid Map: flea, per slot, the trader who pays most, and whether quests or the hideout still
+  need it. It reads the text around the pointer with Windows' own text recognition; it skips
+  right-clicks while aiming (no pointer). Settings › Price check on right-click.
+- Extract names on the map, coloured: green open, yellow needs something, blue Scav only.
+- Each extract lists what it needs: a switch, a payment, a Scav partner (co-op), a red flare.
+- Nearest extract: the exit button in the bar or Ctrl+Alt+E targets the nearest one you can
+  walk out of, with the arrow and distance. In a raid it does so by itself when nothing is left
+  to do on the map or under 7 minutes remain.
+
 ## 0.7.0 (2026-12-10)
 
 Valuables, the game's companions, easy install.

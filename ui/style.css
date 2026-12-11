@@ -230,6 +230,25 @@ button.wide:hover { background: var(--s1); }
 .hidden-layer { display: none; }
 .leaflet-control-attribution { display: none; }
 
+/* ---- 0.8 extracts ---- */
+.xlabel { position: absolute; transform: translate(-50%, 15px); white-space: nowrap; font: 700 11px/1.2 system-ui; padding: 1px 5px; border-radius: 5px;
+  background: rgba(17, 17, 27, 0.82); text-shadow: 0 1px 2px #000; }
+.xlabel.free { color: var(--green); }
+.xlabel.cond { color: var(--yellow); }
+.xlabel.scav { color: var(--sky); opacity: 0.75; }
+
+/* ---- 0.8 price check ---- */
+#priceCard { position: fixed; top: 58px; left: 12px; z-index: 900; display: flex; gap: 10px; align-items: center; padding: 10px 12px; max-width: 420px;
+  background: color-mix(in srgb, var(--mantle) 92%, transparent); border: 1px solid var(--yellow); border-radius: 12px; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45); cursor: pointer; }
+#priceCard.hidden { display: none; }
+#priceCard img { width: 56px; height: 56px; object-fit: contain; flex: none; }
+#priceCard .nn { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+#priceCard .nn > b { font-size: 14px; }
+#priceCard span { color: var(--sub0); font-size: 12.5px; }
+#priceCard span b { color: var(--yellow); }
+#priceCard em { font-style: normal; color: var(--green); font-size: 11.5px; font-weight: 700; }
+#priceCard .x { background: none; border: 0; color: var(--ov1); font-size: 18px; align-self: flex-start; }
+
 /* ---- 0.7 ---- */
 .val { position: absolute; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; pointer-events: auto; cursor: pointer; }
 .val img { width: 30px; height: 30px; object-fit: contain; background: rgba(17, 17, 27, 0.85); border: 1.5px solid var(--peach); border-radius: 7px; padding: 2px; }

@@ -91,3 +91,17 @@ test("route walks to the nearest open objective each time, each objective once",
     assert.equal(r.total, 5 + 15 + 40);
     assert.equal(Logic.route([], null).stops.length, 0);
 });
+
+test("price check finds the item named beside the pointer, else the nearest cell's short name", () => {
+    const items = { a: ["Salewa first aid kit", "Salewa", 1], b: ["Graphics card", "GPU", 2], c: ["Physical Bitcoin", "0.2BTC", 3], d: ["Ox", "Ox", 4] };
+    const w = (text, x, y) => ({ text, x, y, w: text.length * 7, h: 12 });
+    // the hover name, split over words, on a line with other text
+    assert.equal(Logic.findItem([{ words: [w("Graphics", 20, -30), w("card", 80, -30), w("2/2", 120, -30)] }], items), "b");
+    // a misread letter still finds a long name
+    assert.equal(Logic.findItem([{ words: [w("Physlcal", 10, 10), w("Bitcoin", 70, 10)] }], items), "c");
+    // only short names: the nearest one
+    assert.equal(Logic.findItem([{ words: [w("GPU", 200, -80)] }, { words: [w("Salewa", 30, -20)] }], items), "a");
+    // a full name beats a nearer short name
+    assert.equal(Logic.findItem([{ words: [w("Salewa", 5, -5)] }, { words: [w("Graphics", 300, 80), w("card", 360, 80)] }], items), "b");
+    assert.equal(Logic.findItem([{ words: [w("nothing", 0, 0)] }], items), null);
+});

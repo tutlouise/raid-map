@@ -22,6 +22,7 @@
   </div>
   <div class="group right">
     <button id="overlayBtn" class="icon" aria-label="Overlay"></button>
+    <button id="exitBtn" class="icon" aria-label="Extract"></button>
     <button id="findBtn" class="icon" aria-label="Find me"></button>
     <button id="followBtn" class="icon" aria-label="Follow"></button>
     <button id="panelBtn" class="icon" aria-label="Panel"></button>
@@ -29,6 +30,7 @@
 </header>
 
 <!-- overlay page only -->
+<div id="priceCard" class="hidden"></div>
 <div id="ovTop"><span id="ovMap"></span><span id="ovTimer"></span><span id="ovTarget"></span></div>
 <div id="ovList"></div>
 <div id="ovEdit">Drag to move · Ctrl+Alt+L to lock</div>
@@ -115,6 +117,7 @@
     <label class="row"><span>Target the nearest objective</span><input type="checkbox" id="targetPref"></label>
     <label class="row"><span>Overlay during raids</span><input type="checkbox" id="overlayAuto"></label>
     <label class="row"><span>Start with Windows</span><input type="checkbox" id="autostart"></label>
+    <label class="row"><span>Price check on right-click</span><input type="checkbox" id="priceCheck"></label>
     <div class="dh">While the game runs</div>
     <div id="gameDisplay">
       <label class="row"><span>Resolution</span><select id="gdRes"><option value="">Don't change</option><option>1920x1080</option><option>2560x1440</option><option>3440x1440</option><option>3840x2160</option></select></label>

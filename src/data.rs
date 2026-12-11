@@ -11,7 +11,10 @@ use serde_json::{json, Map, Value};
 
 const API: &str = "https://json.tarkov.dev";
 const FRESH: Duration = Duration::from_secs(6 * 3600);
-const FILES: [&str; 7] = ["maps", "maps_en", "tasks", "tasks_en", "items_en", "traders", "traders_en"];
+const BASE: [&str; 5] = ["maps", "tasks", "traders", "hideout", "items"];
+const TRANSLATED: [&str; 5] = ["maps", "tasks", "traders", "hideout", "items"];
+/// Languages tarkov.dev translates into.
+pub const LANGS: [&str; 16] = ["en", "de", "es", "fr", "it", "ja", "ko", "pl", "pt", "ru", "zh", "cs", "hu", "ro", "sk", "tr"];
 /// tarkov.dev's map definitions (projection, floors, image paths), bundled and refreshed.
 const MAP_DEFS_URL: &str = "https://raw.githubusercontent.com/the-hideout/tarkov-dev/main/src/data/maps.json";
 const MAP_DEFS_BUNDLED: &str = include_str!("../data/maps.json");
@@ -62,25 +65,32 @@ impl Store {
         Store { cache, loaded: Mutex::new(HashMap::new()) }
     }
 
-    pub fn get(&self, mode: &str, refresh: bool) -> Result<Arc<Data>, String> {
+    pub fn get(&self, mode: &str, lang: &str, refresh: bool) -> Result<Arc<Data>, String> {
         let mode = if mode == "pve" { "pve" } else { "regular" };
+        let lang = if LANGS.contains(&lang) { lang } else { "en" };
+        let key = format!("{mode}:{lang}");
         if !refresh {
-            if let Some(d) = self.loaded.lock().unwrap().get(mode) {
+            if let Some(d) = self.loaded.lock().unwrap().get(&key) {
                 return Ok(d.clone());
             }
         }
-        let mut raw = HashMap::new();
-        for name in FILES {
+        let mut raw: HashMap<String, Value> = HashMap::new();
+        let names = BASE.iter().map(|n| n.to_string()).chain(TRANSLATED.iter().map(|n| format!("{n}_{lang}")));
+        for name in names {
             let bytes = cached(&self.cache, &format!("{mode}/{name}.json"), &format!("{API}/{mode}/{name}"), refresh)?;
             let v: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{name}: {e}"))?;
-            raw.insert(name, v);
+            let generic = match name.rsplit_once('_') {
+                Some((base, l)) if l == lang => format!("{base}_tr"),
+                _ => name.clone(),
+            };
+            raw.insert(generic, v);
         }
         let defs = cached(&self.cache, "maps-defs.json", MAP_DEFS_URL, refresh)
             .ok()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
             .unwrap_or_else(|| serde_json::from_str(MAP_DEFS_BUNDLED).expect("bundled maps.json"));
         let data = Arc::new(Data::new(mode, raw, defs));
-        self.loaded.lock().unwrap().insert(mode.to_string(), data.clone());
+        self.loaded.lock().unwrap().insert(key, data.clone());
         Ok(data)
     }
 
@@ -110,6 +120,8 @@ pub struct Data {
     tasks: Map<String, Value>,
     quest_items: Map<String, Value>,
     traders: Map<String, Value>,
+    hideout: Map<String, Value>,
+    items: Map<String, Value>,
     tr: HashMap<String, String>,
     /// tarkov.dev map key (e.g. `streets-of-tarkov`) -> interactive map definition
     defs: HashMap<String, Value>,
@@ -155,10 +167,10 @@ fn pretty_switch(raw: &str) -> String {
 }
 
 impl Data {
-    fn new(mode: &str, raw: HashMap<&str, Value>, defs_json: Value) -> Self {
+    fn new(mode: &str, raw: HashMap<String, Value>, defs_json: Value) -> Self {
         let mut tr = HashMap::new();
-        for name in ["maps_en", "tasks_en", "items_en", "traders_en"] {
-            if let Some(m) = raw[name]["data"].as_object() {
+        for name in ["maps_tr", "tasks_tr", "items_tr", "traders_tr", "hideout_tr"] {
+            if let Some(m) = raw.get(name).and_then(|v| v["data"].as_object()) {
                 for (k, v) in m {
                     if let Some(s) = v.as_str() {
                         tr.insert(k.clone(), s.to_string());
@@ -216,6 +228,8 @@ impl Data {
             tasks,
             quest_items: obj(&tasks_data["questItems"]),
             traders: obj(&raw["traders"]["data"]),
+            hideout: raw.get("hideout").map(|h| obj(&h["data"])).unwrap_or_default(),
+            items: raw.get("items").map(|i| obj(&i["data"]["items"])).unwrap_or_default(),
             tr,
             defs,
             def_for,
@@ -243,7 +257,7 @@ impl Data {
         }
     }
 
-    /// Maps, traders, quests (with their objectives) and map definitions: the page loads this once.
+    /// Maps, traders, quests, hideout and the names of every item they mention: loaded once.
     pub fn overview(&self) -> Value {
         let mut maps: Vec<Value> = self
             .maps
@@ -262,32 +276,181 @@ impl Data {
             .iter()
             .map(|(id, t)| (id.clone(), json!({ "name": self.t(&t["name"]), "normalizedName": t["normalizedName"], "image": t["imageLink"] })))
             .collect();
+        let mut names: HashSet<String> = HashSet::new();
+        let mut note = |v: &Value| {
+            if let Some(s) = v.as_str() {
+                names.insert(s.to_string());
+            }
+        };
         let tasks: Vec<Value> = self
             .tasks
             .iter()
             .map(|(id, t)| {
-                let objectives: Vec<Value> = t["objectives"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
+                let objectives: Vec<Value> = arr(&t["objectives"])
                     .map(|o| {
                         let placed = o["zones"].as_array().is_some_and(|z| !z.is_empty())
                             || o["possibleLocations"].as_array().is_some_and(|z| !z.is_empty());
+                        let items: Vec<Value> = arr(&o["items"]).chain(arr(&o["useAny"])).cloned().collect();
+                        items.iter().for_each(&mut note);
+                        note(&o["questItem"]);
+                        note(&o["markerItem"]);
                         json!({
                             "id": o["id"], "type": o["type"], "text": self.t(&o["description"]), "optional": o["optional"],
-                            "count": o["count"], "maps": o["maps"], "placed": placed,
+                            "count": o["count"], "maps": o["maps"], "placed": placed, "items": items, "fir": o["foundInRaid"],
+                            "questItem": o["questItem"], "markerItem": o["markerItem"],
                         })
+                    })
+                    .collect();
+                let rewards = &t["finishRewards"];
+                arr(&rewards["items"]).for_each(|r| note(&r["item"]));
+                let keys: Vec<Value> = arr(&t["neededKeys"])
+                    .map(|k| {
+                        arr(&k["keys"]).for_each(&mut note);
+                        json!({ "map": k["map"], "keys": k["keys"] })
                     })
                     .collect();
                 json!({
                     "id": id, "name": self.t(&t["name"]), "trader": t["trader"], "minLevel": t["minPlayerLevel"],
                     "kappa": t["kappaRequired"], "lightkeeper": t["lightkeeperRequired"], "wiki": t["wikiLink"],
-                    "map": t["map"], "requires": self.requires.get(id), "objectives": objectives,
-                    "neededKeys": t["neededKeys"].as_array().map(|a| a.iter().flat_map(|k| k["keys"].as_array().cloned().unwrap_or_default()).collect::<Vec<_>>()),
+                    "map": t["map"], "requires": self.requires.get(id), "taskRequirements": t["taskRequirements"],
+                    "traderRequirements": t["traderRequirements"], "faction": t["factionName"], "xp": t["experience"],
+                    "restartable": t["restartable"], "image": t["taskImageLink"], "objectives": objectives, "keys": keys,
+                    "rewards": {
+                        "items": arr(&rewards["items"]).map(|r| json!([r["item"], r["count"]])).collect::<Vec<_>>(),
+                        "standing": arr(&rewards["traderStanding"]).map(|r| json!([r["trader"], r["standing"]])).collect::<Vec<_>>(),
+                        "skills": arr(&rewards["skillLevelReward"]).map(|r| json!([self.t(&r["name"]), r["level"]])).collect::<Vec<_>>(),
+                        "unlocks": arr(&rewards["offerUnlock"]).map(|r| { note(&r["item"]); json!([r["item"], r["trader"], r["level"]]) }).collect::<Vec<_>>(),
+                    },
                 })
             })
             .collect();
-        json!({ "mode": self.mode, "maps": maps, "traders": traders, "tasks": tasks, "defs": self.defs })
+        let hideout: Vec<Value> = self
+            .hideout
+            .values()
+            .map(|st| {
+                let levels: Vec<Value> = arr(&st["levels"])
+                    .map(|l| {
+                        let items: Vec<Value> = arr(&l["itemRequirements"])
+                            .map(|r| {
+                                note(&r["item"]);
+                                json!([r["item"], r["count"], r["attributes"]["foundInRaid"].as_bool().unwrap_or(false)])
+                            })
+                            .collect();
+                        json!({
+                            "level": l["level"], "time": l["constructionTime"], "items": items,
+                            "stations": arr(&l["stationLevelRequirements"]).map(|r| json!([r["station"], r["level"]])).collect::<Vec<_>>(),
+                            "traders": arr(&l["traderRequirements"]).map(|r| json!([r["trader"], r["value"].as_i64().or(r["level"].as_i64())])).collect::<Vec<_>>(),
+                            "skills": arr(&l["skillRequirements"]).map(|r| json!([self.t(&r["name"]), r["level"]])).collect::<Vec<_>>(),
+                        })
+                    })
+                    .collect();
+                json!({ "id": st["id"], "name": self.t(&st["name"]), "normalizedName": st["normalizedName"], "levels": levels })
+            })
+            .collect();
+        let items: Map<String, Value> = names
+            .into_iter()
+            .map(|id| {
+                let (n, s) = self.item_name(&id);
+                let price = self.items.get(&id).map(|i| i["avg24hPrice"].as_i64().filter(|p| *p > 0).or(i["basePrice"].as_i64())).unwrap_or(None);
+                (id, json!([n, s, price]))
+            })
+            .collect();
+        json!({ "mode": self.mode, "maps": maps, "traders": traders, "tasks": tasks, "hideout": hideout, "items": items, "defs": self.defs })
+    }
+
+    /// Items whose name contains `q`, best first.
+    pub fn search(&self, q: &str) -> Value {
+        let q = q.trim().to_lowercase();
+        if q.len() < 2 {
+            return json!([]);
+        }
+        let mut hits: Vec<(usize, Value)> = self
+            .items
+            .keys()
+            .filter_map(|id| {
+                let (n, s) = self.item_name(id);
+                let (nl, sl) = (n.to_lowercase(), s.to_lowercase());
+                let rank = if sl == q || nl == q {
+                    0
+                } else if sl.starts_with(&q) || nl.starts_with(&q) {
+                    1
+                } else if nl.contains(&q) || sl.contains(&q) {
+                    2
+                } else {
+                    return None;
+                };
+                Some((rank * 1000 + n.len(), json!({ "id": id, "name": n, "short": s })))
+            })
+            .collect();
+        hits.sort_by_key(|(r, _)| *r);
+        Value::Array(hits.into_iter().take(40).map(|(_, v)| v).collect())
+    }
+
+    /// One item: price, what needs it (quests, hideout), what it opens and where it lies loose.
+    pub fn item(&self, id: &str) -> Value {
+        let (name, short) = self.item_name(id);
+        let it = self.items.get(id);
+        let mut quests = Vec::new();
+        let mut rewards = Vec::new();
+        for (tid, t) in &self.tasks {
+            let mut best: Option<Value> = None;
+            for o in arr(&t["objectives"]) {
+                let list: Vec<&Value> = arr(&o["items"]).chain(arr(&o["useAny"])).collect();
+                let uses = list.iter().any(|x| *x == id) || o["questItem"] == id || o["markerItem"] == id;
+                if !uses {
+                    continue;
+                }
+                let kind = o["type"].as_str().unwrap_or_default();
+                // a hand-in of this one item; anything else (any of a list, sell, build) is a use
+                let specific = list.len() <= 1 && matches!(kind, "giveItem" | "findItem" | "plantItem" | "mark");
+                let count = o["count"].as_i64().unwrap_or(1);
+                let entry = json!({ "task": tid, "type": kind, "count": count, "fir": o["foundInRaid"], "any": !specific });
+                let better = match &best {
+                    None => true,
+                    Some(b) => (b["any"].as_bool() == Some(true) && specific) || count > b["count"].as_i64().unwrap_or(0),
+                };
+                if better {
+                    best = Some(entry);
+                }
+            }
+            if let Some(b) = best {
+                quests.push(b);
+            }
+            if arr(&t["neededKeys"]).any(|k| arr(&k["keys"]).any(|x| x == id)) {
+                quests.push(json!({ "task": tid, "type": "key" }));
+            }
+            if arr(&t["finishRewards"]["items"]).any(|r| r["item"] == id) {
+                rewards.push(json!(tid));
+            }
+        }
+        let mut hideout = Vec::new();
+        for st in self.hideout.values() {
+            for l in arr(&st["levels"]) {
+                for r in arr(&l["itemRequirements"]).filter(|r| r["item"] == id) {
+                    hideout.push(json!({ "station": st["id"], "name": self.t(&st["name"]), "level": l["level"], "count": r["count"],
+                                         "fir": r["attributes"]["foundInRaid"] }));
+                }
+            }
+        }
+        let mut opens = Vec::new();
+        let mut loose = Vec::new();
+        for m in self.maps.values() {
+            let mname = self.t(&m["name"]);
+            for l in arr(&m["locks"]).filter(|l| l["key"] == id) {
+                opens.push(json!({ "map": m["id"], "mapName": mname, "p": p3(&l["position"]), "type": l["lockType"] }));
+            }
+            let n = arr(&m["lootLoose"]).filter(|l| arr(&l["items"]).any(|x| x == id)).count();
+            if n > 0 {
+                loose.push(json!({ "map": m["id"], "mapName": mname, "spots": n }));
+            }
+        }
+        json!({
+            "id": id, "name": name, "short": short,
+            "avg": it.and_then(|i| i["avg24hPrice"].as_i64()), "low": it.and_then(|i| i["lastLowPrice"].as_i64()),
+            "base": it.and_then(|i| i["basePrice"].as_i64()), "wiki": it.map(|i| i["wikiLink"].clone()),
+            "size": it.map(|i| json!([i["width"], i["height"]])), "types": it.map(|i| i["types"].clone()),
+            "quests": quests, "rewards": rewards, "hideout": hideout, "opens": opens, "loose": loose,
+        })
     }
 
     /// Everything placed on one map.
@@ -462,14 +625,14 @@ mod tests {
             "questItems": { "q1": { "name": "q1 Name", "shortName": "q1 ShortName" } }
         }});
         let en = |pairs: &[(&str, &str)]| json!({ "data": pairs.iter().map(|(k, v)| (k.to_string(), json!(v))).collect::<Map<_, _>>() });
-        let mut raw = HashMap::new();
-        raw.insert("maps", maps);
-        raw.insert("maps_en", en(&[("m1 Name", "Night Factory"), ("x1", "Gate 3"), ("c1 Name", "Jacket")]));
-        raw.insert("tasks", tasks);
-        raw.insert("tasks_en", en(&[("t1 name", "Debut"), ("o1", "Find the place"), ("q1 Name", "Blue folder"), ("q1 ShortName", "Folder")]));
-        raw.insert("items_en", en(&[("k1 Name", "Factory exit key"), ("k1 ShortName", "Exit"), ("i1 Name", "Bolts")]));
-        raw.insert("traders", json!({ "data": {} }));
-        raw.insert("traders_en", json!({ "data": {} }));
+        let mut raw: HashMap<String, Value> = HashMap::new();
+        raw.insert("maps".into(), maps);
+        raw.insert("maps_tr".into(), en(&[("m1 Name", "Night Factory"), ("x1", "Gate 3"), ("c1 Name", "Jacket")]));
+        raw.insert("tasks".into(), tasks);
+        raw.insert("tasks_tr".into(), en(&[("t1 name", "Debut"), ("o1", "Find the place"), ("q1 Name", "Blue folder"), ("q1 ShortName", "Folder")]));
+        raw.insert("items_tr".into(), en(&[("k1 Name", "Factory exit key"), ("k1 ShortName", "Exit"), ("i1 Name", "Bolts")]));
+        raw.insert("traders".into(), json!({ "data": {} }));
+        raw.insert("traders_tr".into(), json!({ "data": {} }));
         Data::new("regular", raw, serde_json::from_str(MAP_DEFS_BUNDLED).unwrap())
     }
 

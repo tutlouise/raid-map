@@ -4,6 +4,7 @@
 //! game's own log files. Nothing reads or touches the game itself.
 
 mod data;
+mod journey;
 mod logs;
 mod progress;
 mod screens;
@@ -14,14 +15,17 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
 
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tao::dpi::{PhysicalPosition, PhysicalSize};
-use tao::event::{Event, StartCause, WindowEvent};
+use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::window::{Icon, WindowBuilder};
+use tao::platform::windows::WindowBuilderExtWindows;
+use tao::window::{Icon, Window, WindowBuilder, WindowId};
 use wry::http::{header::CONTENT_TYPE, Request, Response};
-use wry::{WebContext, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -35,6 +39,9 @@ struct Settings {
     logs: Option<PathBuf>,
     /// Page preferences (layers, filters), kept as the page sends them.
     ui: Option<Value>,
+    overlay: Option<[i32; 4]>,
+    overlay_shown: Option<bool>,
+    overlay_locked: Option<bool>,
 }
 
 fn config_dir() -> PathBuf {
@@ -58,20 +65,31 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Who {
+    Main,
+    Overlay,
+}
+
 enum UserEvent {
     Fix(screens::Fix),
     Logs(logs::Batch),
-    Ipc(String),
+    Ipc(Who, String),
+    Hotkey(u32),
 }
 
-/// What the page needs to know; replayed in full when it (re)loads.
+/// What the pages need to know; replayed in full when one (re)loads.
 #[derive(Default)]
 struct Live {
     mode: Option<String>,
+    lang: String,
     map: Option<Value>,
     fix: Option<screens::Fix>,
     trail: Vec<screens::Fix>,
     progress: HashMap<String, progress::Progress>,
+    journeys: HashMap<String, journey::Journey>,
+    /// "loading" | "raid" | "menu", with the map event and times
+    raid: Value,
     replayed: bool,
 }
 
@@ -79,17 +97,31 @@ fn progress_for<'a>(live: &'a mut Live, mode: &str) -> &'a mut progress::Progres
     live.progress.entry(mode.to_string()).or_insert_with(|| progress::Progress::load(&progress::path_for(&config_dir(), mode)))
 }
 
+fn journey_for<'a>(live: &'a mut Live, mode: &str) -> &'a mut journey::Journey {
+    live.journeys.entry(mode.to_string()).or_insert_with(|| journey::Journey::load(&journey::path_for(&config_dir(), mode)))
+}
+
 fn quests_json(live: &mut Live, store: &data::Store, mode: &str) -> Value {
-    let requires = store.get(mode, false).map(|d| d.requires.clone()).unwrap_or_default();
+    let lang = live.lang.clone();
+    let requires = store.get(mode, &lang, false).map(|d| d.requires.clone()).unwrap_or_default();
     let p = progress_for(live, mode);
     json!({ "mode": mode, "states": p.effective(&requires), "manual": p.manual })
 }
 
-const UI: [(&str, &str, &[u8]); 6] = [
+fn state_path(mode: &str) -> PathBuf {
+    config_dir().join(format!("state-{}.json", if mode == "pve" { "pve" } else { "regular" }))
+}
+
+fn load_state(mode: &str) -> Value {
+    std::fs::read(state_path(mode)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(json!({}))
+}
+
+const UI: [(&str, &str, &[u8]); 7] = [
     ("/index.html", "text/html", include_bytes!("../ui/index.html")),
     ("/style.css", "text/css", include_bytes!("../ui/style.css")),
     ("/app.js", "text/javascript", include_bytes!("../ui/app.js")),
     ("/geo.js", "text/javascript", include_bytes!("../ui/geo.js")),
+    ("/logic.js", "text/javascript", include_bytes!("../ui/logic.js")),
     ("/vendor/leaflet.js", "text/javascript", include_bytes!("../ui/vendor/leaflet.js")),
     ("/vendor/leaflet.css", "text/css", include_bytes!("../ui/vendor/leaflet.css")),
 ];
@@ -103,14 +135,43 @@ fn respond(status: u16, kind: &str, body: Vec<u8>) -> Response<Cow<'static, [u8]
         .unwrap()
 }
 
+fn unescape(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < bytes.len() => {
+                if let Ok(b) = u8::from_str_radix(&v[i + 1..i + 3], 16) {
+                    out.push(b);
+                    i += 2;
+                } else {
+                    out.push(b'%');
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn query(req: &Request<Vec<u8>>) -> HashMap<String, String> {
     req.uri()
         .query()
         .unwrap_or_default()
         .split('&')
         .filter_map(|kv| kv.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.replace("%20", " ")))
+        .map(|(k, v)| (k.to_string(), unescape(v)))
         .collect()
+}
+
+fn json_or_error(r: Result<Value, String>) -> Response<Cow<'static, [u8]>> {
+    match r {
+        Ok(v) => respond(200, "application/json", serde_json::to_vec(&v).unwrap_or_default()),
+        Err(e) => respond(503, "application/json", serde_json::to_vec(&json!({ "error": e })).unwrap_or_default()),
+    }
 }
 
 fn serve(store: &data::Store, req: Request<Vec<u8>>) -> Response<Cow<'static, [u8]>> {
@@ -121,20 +182,18 @@ fn serve(store: &data::Store, req: Request<Vec<u8>>) -> Response<Cow<'static, [u
     }
     let q = query(&req);
     let mode = q.get("mode").map(String::as_str).unwrap_or("regular");
+    let lang = q.get("lang").map(String::as_str).unwrap_or("en");
     let refresh = q.get("refresh").is_some_and(|v| v == "1");
+    let arg = |k: &str| q.get(k).cloned().unwrap_or_default();
     match path.as_str() {
-        "/api/overview" => match store.get(mode, refresh) {
-            Ok(d) => respond(200, "application/json", serde_json::to_vec(&d.overview()).unwrap_or_default()),
-            Err(e) => respond(503, "application/json", serde_json::to_vec(&json!({ "error": e })).unwrap_or_default()),
+        "/api/overview" => json_or_error(store.get(mode, lang, refresh).map(|d| d.overview())),
+        "/api/map" => match store.get(mode, lang, false).map(|d| d.map(&arg("id"))) {
+            Ok(Some(m)) => respond(200, "application/json", serde_json::to_vec(&m).unwrap_or_default()),
+            Ok(None) => respond(404, "application/json", b"{\"error\":\"no such map\"}".to_vec()),
+            Err(e) => json_or_error(Err(e)),
         },
-        "/api/map" => {
-            let id = q.get("id").cloned().unwrap_or_default();
-            match store.get(mode, false).map(|d| d.map(&id)) {
-                Ok(Some(m)) => respond(200, "application/json", serde_json::to_vec(&m).unwrap_or_default()),
-                Ok(None) => respond(404, "application/json", b"{\"error\":\"no such map\"}".to_vec()),
-                Err(e) => respond(503, "application/json", serde_json::to_vec(&json!({ "error": e })).unwrap_or_default()),
-            }
-        }
+        "/api/search" => json_or_error(store.get(mode, lang, false).map(|d| d.search(&arg("q")))),
+        "/api/item" => json_or_error(store.get(mode, lang, false).map(|d| d.item(&arg("id")))),
         p if p.starts_with("/svg/") => match store.svg(&p[5..]) {
             Ok(b) => respond(200, "image/svg+xml", b),
             Err(e) => respond(502, "text/plain", e.into_bytes()),
@@ -144,7 +203,7 @@ fn serve(store: &data::Store, req: Request<Vec<u8>>) -> Response<Cow<'static, [u
 }
 
 fn icon() -> Option<Icon> {
-    // A mauve ring with a dark arrow: the player marker.
+    // A mauve disc with a dark arrow: the player marker.
     let n = 64u32;
     let mut rgba = vec![0u8; (n * n * 4) as usize];
     let c = (n as f32 - 1.0) / 2.0;
@@ -153,12 +212,10 @@ fn icon() -> Option<Icon> {
             let (dx, dy) = (x as f32 - c, y as f32 - c);
             let d = (dx * dx + dy * dy).sqrt();
             let i = ((y * n + x) * 4) as usize;
-            let inside_arrow = {
-                let t = (y as f32 - 12.0) / 40.0; // 0 at the tip, 1 at the base
-                (0.0..=1.0).contains(&t) && dx.abs() <= t * 16.0 && !(t > 0.7 && dx.abs() < (t - 0.7) * 30.0)
-            };
+            let t = (y as f32 - 12.0) / 40.0; // 0 at the tip, 1 at the base
+            let arrow = (0.0..=1.0).contains(&t) && dx.abs() <= t * 16.0 && !(t > 0.7 && dx.abs() < (t - 0.7) * 30.0);
             if d <= c {
-                let (r, g, b) = if inside_arrow { (30, 30, 46) } else { (203, 166, 247) };
+                let (r, g, b) = if arrow { (30, 30, 46) } else { (203, 166, 247) };
                 rgba[i..i + 4].copy_from_slice(&[r, g, b, 255]);
             }
         }
@@ -173,19 +230,74 @@ fn open_url(url: &str) {
     }
 }
 
+fn push(wv: &WebView, kind: &str, payload: &Value) {
+    let msg = json!({ "kind": kind, "data": payload });
+    let _ = wv.evaluate_script(&format!("window.RM && RM.receive({msg})"));
+}
+
+/// Hotkeys that work while the game has focus.
+const HOTKEYS: [(&str, &str); 5] = [
+    ("overlay", "Ctrl+Alt+M"),
+    ("lock", "Ctrl+Alt+L"),
+    ("zoomIn", "Ctrl+Alt+Up"),
+    ("zoomOut", "Ctrl+Alt+Down"),
+    ("next", "Ctrl+Alt+N"),
+];
+
+fn hotkeys() -> Vec<(HotKey, &'static str)> {
+    let m = Some(Modifiers::CONTROL | Modifiers::ALT);
+    vec![
+        (HotKey::new(m, Code::KeyM), "overlay"),
+        (HotKey::new(m, Code::KeyL), "lock"),
+        (HotKey::new(m, Code::ArrowUp), "zoomIn"),
+        (HotKey::new(m, Code::ArrowDown), "zoomOut"),
+        (HotKey::new(m, Code::KeyN), "next"),
+    ]
+}
+
+fn build_webview(
+    window: &Window,
+    ctx: &mut WebContext,
+    store: Arc<data::Store>,
+    proxy: EventLoopProxy<UserEvent>,
+    who: Who,
+) -> WebView {
+    let url = if who == Who::Overlay { "http://rm.localhost/index.html?overlay=1" } else { "http://rm.localhost/index.html" };
+    WebViewBuilder::new_with_web_context(ctx)
+        .with_transparent(who == Who::Overlay)
+        .with_background_color(if who == Who::Overlay { (0, 0, 0, 0) } else { (17, 17, 27, 255) })
+        .with_asynchronous_custom_protocol("rm".into(), move |_id, req, responder| {
+            let store = store.clone();
+            std::thread::spawn(move || responder.respond(serve(&store, req)));
+        })
+        .with_ipc_handler(move |req: Request<String>| {
+            let _ = proxy.send_event(UserEvent::Ipc(who, req.into_body()));
+        })
+        .with_navigation_handler(|url| url.starts_with("http://rm.localhost/") || url.starts_with("rm://"))
+        .with_new_window_req_handler(|url, _features| {
+            open_url(&url);
+            wry::NewWindowResponse::Deny
+        })
+        .with_devtools(cfg!(debug_assertions))
+        .with_url(url)
+        .build(window)
+        .expect("webview")
+}
+
 fn main() {
     let mut settings = Settings::load();
     let store = Arc::new(data::Store::new(cache_dir()));
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy: EventLoopProxy<UserEvent> = event_loop.create_proxy();
 
+    // main window
     let mut wb = WindowBuilder::new().with_title("Raid Map").with_window_icon(icon()).with_min_inner_size(PhysicalSize::new(420, 360));
+    let monitors: Vec<_> = event_loop.available_monitors().collect();
+    let primary = event_loop.primary_monitor();
     if let Some([x, y, w, h]) = settings.window {
         wb = wb.with_position(PhysicalPosition::new(x, y)).with_inner_size(PhysicalSize::new(w.max(420) as u32, h.max(360) as u32));
     } else {
         // first start: the second monitor if there is one, else most of the main one
-        let monitors: Vec<_> = event_loop.available_monitors().collect();
-        let primary = event_loop.primary_monitor();
         let pick = monitors.iter().find(|m| Some(m.name()) != primary.as_ref().map(|p| p.name())).or(primary.as_ref());
         if let Some(m) = pick {
             let (pos, size) = (m.position(), m.size());
@@ -199,31 +311,58 @@ fn main() {
         window.set_maximized(true);
     }
 
+    // overlay: a small see-through map over the game, never focused, clicks pass through when locked
+    let [ox, oy, ow, oh] = settings.overlay.unwrap_or_else(|| {
+        let (pos, size) = primary.as_ref().map(|p| (p.position(), p.size())).unwrap_or((PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080)));
+        let side = (size.height as i32 / 3).clamp(300, 520);
+        [pos.x + size.width as i32 - side - 24, pos.y + 90, side, side + 90]
+    });
+    let overlay = WindowBuilder::new()
+        .with_title("Raid Map overlay")
+        .with_window_icon(icon())
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top(true)
+        .with_focusable(false)
+        .with_focused(false)
+        .with_skip_taskbar(true)
+        .with_visible(false)
+        .with_position(PhysicalPosition::new(ox, oy))
+        .with_inner_size(PhysicalSize::new(ow.max(200) as u32, oh.max(200) as u32))
+        .build(&event_loop)
+        .expect("overlay window");
+    let mut locked = settings.overlay_locked.unwrap_or(true);
+    let _ = overlay.set_ignore_cursor_events(locked);
+
     let mut web_context = WebContext::new(Some(cache_dir().join("webview")));
-    let serve_store = store.clone();
-    let ipc_proxy = proxy.clone();
-    let webview = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_background_color((17, 17, 27, 255))
-        .with_asynchronous_custom_protocol("rm".into(), move |_id, req, responder| {
-            let store = serve_store.clone();
-            std::thread::spawn(move || responder.respond(serve(&store, req)));
-        })
-        .with_ipc_handler(move |req: Request<String>| {
-            let _ = ipc_proxy.send_event(UserEvent::Ipc(req.into_body()));
-        })
-        .with_navigation_handler(|url| url.starts_with("http://rm.localhost/") || url.starts_with("rm://"))
-        .with_new_window_req_handler(|url, _features| {
-            open_url(&url);
-            wry::NewWindowResponse::Deny
-        })
-        .with_devtools(cfg!(debug_assertions))
-        .with_url("http://rm.localhost/index.html")
-        .build(&window)
-        .expect("webview");
+    let webview = build_webview(&window, &mut web_context, store.clone(), proxy.clone(), Who::Main);
+    let overlay_view = build_webview(&overlay, &mut web_context, store.clone(), proxy.clone(), Who::Overlay);
+    let mut overlay_shown = false;
+    let (main_id, overlay_id): (WindowId, WindowId) = (window.id(), overlay.id());
+
+    // hotkeys
+    let hotkey_manager = GlobalHotKeyManager::new().ok();
+    let keys = hotkeys();
+    let mut hotkey_names: HashMap<u32, &'static str> = HashMap::new();
+    let mut hotkeys_ok = Vec::new();
+    if let Some(m) = &hotkey_manager {
+        for (k, name) in &keys {
+            if m.register(*k).is_ok() {
+                hotkey_names.insert(k.id(), name);
+                hotkeys_ok.push(*name);
+            }
+        }
+    }
+    let hp = proxy.clone();
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
+        if e.state() == HotKeyState::Pressed {
+            let _ = hp.send_event(UserEvent::Hotkey(e.id()));
+        }
+    }));
 
     // screenshots
     let shots_dir = settings.screenshots.clone().or_else(screens::default_dir);
-    let mut live = Live::default();
+    let mut live = Live { lang: "en".into(), raid: json!({ "state": "menu" }), ..Default::default() };
     if let Some(dir) = &shots_dir {
         live.fix = screens::latest(dir);
     }
@@ -253,21 +392,22 @@ fn main() {
         });
     }
 
-    let push = |wv: &wry::WebView, kind: &str, payload: Value| {
-        let msg = json!({ "kind": kind, "data": payload });
-        let _ = wv.evaluate_script(&format!("window.RM && RM.receive({msg})"));
-    };
-
     let status = json!({
         "version": VERSION,
         "screenshots": shots_dir.as_ref().map(|p| p.display().to_string()),
         "logs": logs_dir.as_ref().map(|p| p.display().to_string()),
+        "hotkeys": HOTKEYS.iter().filter(|(n, _)| hotkeys_ok.contains(n)).map(|(n, k)| json!([n, k])).collect::<Vec<_>>(),
     });
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let views = [&webview, &overlay_view];
+        let to_all = |kind: &str, v: &Value| {
+            for wv in views {
+                push(wv, kind, v);
+            }
+        };
         match event {
-            Event::NewEvents(StartCause::Init) => {}
             Event::UserEvent(UserEvent::Fix(fix)) => {
                 if live.trail.last().is_none_or(|l| fix.at.saturating_sub(l.at) > 45 * 60 * 1000) {
                     live.trail.clear(); // a gap this long is a new raid
@@ -277,65 +417,131 @@ fn main() {
                     live.trail.remove(0);
                 }
                 live.fix = Some(fix.clone());
-                push(&webview, "fix", json!(fix));
+                to_all("fix", &json!(fix));
             }
             Event::UserEvent(UserEvent::Logs(batch)) => {
                 let mode = batch.mode.clone();
                 let mut changed = false;
                 for e in &batch.events {
+                    let fresh = journey_for(&mut live, &mode).note(e).is_some();
                     match e {
                         logs::LogEvent::Task { id, status, at } => {
                             changed |= progress_for(&mut live, &mode).record(id, *status, at);
                         }
                         logs::LogEvent::MapLoading { .. } | logs::LogEvent::MapLocation { .. } => {
                             let v = json!({ "event": e, "live": batch.live });
+                            if matches!(e, logs::LogEvent::MapLoading { .. }) {
+                                live.raid = json!({ "state": "loading", "map": v, "loaded": e_at(e) });
+                                if batch.live {
+                                    live.trail.clear();
+                                }
+                            } else {
+                                live.raid["map"] = v.clone();
+                            }
                             live.map = Some(v.clone());
-                            if batch.live {
-                                live.trail.clear();
-                            }
                             if batch.live || live.replayed {
-                                push(&webview, "map", v);
+                                to_all("map", &v);
                             }
+                        }
+                        logs::LogEvent::RaidStarted { at } => {
+                            live.raid["state"] = json!("raid");
+                            live.raid["started"] = json!(at);
+                        }
+                        logs::LogEvent::ProfileLoaded { at } => {
+                            if live.raid["state"] == "raid" {
+                                live.raid["state"] = json!("menu");
+                                live.raid["ended"] = json!(at);
+                                if batch.live && fresh {
+                                    let mut r = live.raid.clone();
+                                    let j = journey_for(&mut live, &mode);
+                                    r["record"] = journey::raids(&j.entries).last().cloned().unwrap_or(Value::Null);
+                                    to_all("raidEnd", &r);
+                                }
+                            } else if live.raid["state"] == "loading" && live.raid["started"].is_null() {
+                                live.raid["state"] = json!("menu");
+                            }
+                        }
+                        logs::LogEvent::MatchAborted { .. } => {
+                            live.raid = json!({ "state": "menu" });
                         }
                         logs::LogEvent::Mode { .. } => {}
                     }
+                }
+                if live.replayed {
+                    to_all("raid", &live.raid);
                 }
                 let mode_changed = live.mode.as_deref() != Some(mode.as_str());
                 live.mode = Some(mode.clone());
                 if changed {
                     let _ = progress_for(&mut live, &mode).save(&progress::path_for(&config_dir(), &mode));
                 }
+                journey_for(&mut live, &mode).save(&journey::path_for(&config_dir(), &mode));
                 if live.replayed && (changed || mode_changed) {
                     if mode_changed {
-                        push(&webview, "mode", json!(mode));
+                        to_all("mode", &json!(mode));
                     }
                     let q = quests_json(&mut live, &store, &mode);
-                    push(&webview, "quests", q);
+                    to_all("quests", &q);
                 }
             }
-            Event::UserEvent(UserEvent::Ipc(body)) => {
+            Event::UserEvent(UserEvent::Hotkey(id)) => match hotkey_names.get(&id).copied() {
+                Some("overlay") => {
+                    overlay_shown = !overlay_shown;
+                    overlay.set_visible(overlay_shown);
+                    settings.overlay_shown = Some(overlay_shown);
+                    to_all("overlay", &json!({ "shown": overlay_shown, "locked": locked }));
+                }
+                Some("lock") => {
+                    locked = !locked;
+                    let _ = overlay.set_ignore_cursor_events(locked);
+                    settings.overlay_locked = Some(locked);
+                    settings.save();
+                    if !overlay_shown {
+                        overlay_shown = true;
+                        overlay.set_visible(true);
+                    }
+                    to_all("overlay", &json!({ "shown": overlay_shown, "locked": locked }));
+                }
+                Some(name) => to_all("hotkey", &json!(name)),
+                None => {}
+            },
+            Event::UserEvent(UserEvent::Ipc(who, body)) => {
                 let Ok(msg) = serde_json::from_str::<Value>(&body) else { return };
+                let target = if who == Who::Overlay { &overlay_view } else { &webview };
                 match msg["cmd"].as_str().unwrap_or_default() {
                     "ready" => {
                         live.replayed = true;
-                        let mode = msg["mode"].as_str().map(String::from).or(live.mode.clone()).unwrap_or_else(|| "regular".into());
+                        if let Some(l) = msg["lang"].as_str() {
+                            live.lang = l.to_string();
+                        }
+                        let mode = live.mode.clone().unwrap_or_else(|| "regular".into());
                         let state = json!({
                             "status": status, "mode": live.mode, "map": live.map, "fix": live.fix, "trail": live.trail,
-                            "onTop": settings.on_top.unwrap_or(false), "ui": settings.ui,
+                            "onTop": settings.on_top.unwrap_or(false), "ui": settings.ui, "raid": live.raid,
+                            "state": { "regular": load_state("regular"), "pve": load_state("pve") },
+                            "overlay": { "shown": overlay_shown, "locked": locked },
                         });
-                        push(&webview, "init", state);
-                        let s2 = store.clone();
+                        push(target, "init", &state);
+                        let (s2, p, lang) = (store.clone(), proxy.clone(), live.lang.clone());
                         // data may need the network: load off the UI thread, then send quests
-                        let p = proxy.clone();
                         std::thread::spawn(move || {
-                            let _ = s2.get(&mode, false);
-                            let _ = p.send_event(UserEvent::Ipc(json!({ "cmd": "quests", "mode": mode }).to_string()));
+                            let _ = s2.get(&mode, &lang, false);
+                            let _ = p.send_event(UserEvent::Ipc(who, json!({ "cmd": "quests", "mode": mode }).to_string()));
                         });
                     }
                     "quests" => {
                         let mode = msg["mode"].as_str().unwrap_or("regular").to_string();
+                        if let Some(l) = msg["lang"].as_str() {
+                            live.lang = l.to_string();
+                        }
                         let q = quests_json(&mut live, &store, &mode);
-                        push(&webview, "quests", q);
+                        push(target, "quests", &q);
+                    }
+                    "journey" => {
+                        let mode = msg["mode"].as_str().unwrap_or("regular").to_string();
+                        let j = journey_for(&mut live, &mode);
+                        let v = json!({ "mode": mode, "entries": j.entries, "raids": journey::raids(&j.entries) });
+                        push(target, "journey", &v);
                     }
                     "setQuest" => {
                         let mode = msg["mode"].as_str().unwrap_or("regular").to_string();
@@ -345,7 +551,14 @@ fn main() {
                         p.set_manual(&id, state);
                         let _ = p.save(&progress::path_for(&config_dir(), &mode));
                         let q = quests_json(&mut live, &store, &mode);
-                        push(&webview, "quests", q);
+                        to_all("quests", &q);
+                    }
+                    "saveState" => {
+                        let mode = msg["mode"].as_str().unwrap_or("regular");
+                        let _ = std::fs::create_dir_all(config_dir());
+                        let _ = std::fs::write(state_path(mode), serde_json::to_vec(&msg["state"]).unwrap_or_default());
+                        let other = if who == Who::Main { &overlay_view } else { &webview };
+                        push(other, "state", &json!({ "mode": mode, "state": msg["state"] }));
                     }
                     "onTop" => {
                         let on = msg["on"].as_bool().unwrap_or(false);
@@ -353,28 +566,70 @@ fn main() {
                         settings.on_top = Some(on);
                         settings.save();
                     }
-                    "ui" => {
+                    "overlay" => {
+                        overlay_shown = msg["shown"].as_bool().unwrap_or(!overlay_shown);
+                        overlay.set_visible(overlay_shown);
+                        settings.overlay_shown = Some(overlay_shown);
+                        to_all("overlay", &json!({ "shown": overlay_shown, "locked": locked }));
+                    }
+                    "drag" if who == Who::Overlay => {
+                        let _ = overlay.drag_window();
+                    }
+                    "target" => {
+                        let other = if who == Who::Main { &overlay_view } else { &webview };
+                        push(other, "target", &msg["target"]);
+                    }
+                    "ui" if who == Who::Main => {
                         settings.ui = Some(msg["ui"].clone());
                         settings.save();
+                        push(&overlay_view, "ui", &msg["ui"]);
                     }
                     "open" => open_url(msg["url"].as_str().unwrap_or_default()),
                     _ => {}
                 }
             }
-            Event::WindowEvent { event: WindowEvent::Moved(_) | WindowEvent::Resized(_), .. } => {
-                let maximized = window.is_maximized();
-                settings.maximized = Some(maximized);
-                if !maximized && !window.is_minimized() {
-                    if let (Ok(pos), size) = (window.outer_position(), window.inner_size()) {
-                        settings.window = Some([pos.x, pos.y, size.width as i32, size.height as i32]);
+            Event::WindowEvent { window_id, event: WindowEvent::Moved(_) | WindowEvent::Resized(_), .. } => {
+                if window_id == main_id {
+                    let maximized = window.is_maximized();
+                    settings.maximized = Some(maximized);
+                    if !maximized && !window.is_minimized() {
+                        if let Ok(pos) = window.outer_position() {
+                            let size = window.inner_size();
+                            settings.window = Some([pos.x, pos.y, size.width as i32, size.height as i32]);
+                        }
+                    }
+                } else if window_id == overlay_id {
+                    if let Ok(pos) = overlay.outer_position() {
+                        let size = overlay.inner_size();
+                        settings.overlay = Some([pos.x, pos.y, size.width as i32, size.height as i32]);
                     }
                 }
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } if window_id == main_id => {
                 settings.save();
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
         }
     });
+}
+
+fn e_at(e: &logs::LogEvent) -> Value {
+    match e {
+        logs::LogEvent::MapLoading { at, .. } | logs::LogEvent::MapLocation { at, .. } => json!(at),
+        _ => Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_values_are_unescaped() {
+        assert_eq!(unescape("gas%20analyzer"), "gas analyzer");
+        assert_eq!(unescape("a+b"), "a b");
+        assert_eq!(unescape("%D0%B3"), "г");
+        assert_eq!(unescape("100%"), "100%");
+    }
 }

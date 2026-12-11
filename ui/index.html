@@ -12,28 +12,39 @@
 
 <header id="bar">
   <div class="group">
-    <select id="mapPick" title=""></select>
+    <select id="mapPick"></select>
     <button id="modeChip" class="chip"></button>
   </div>
   <div class="group" id="statusGroup">
     <span id="raidChip" class="chip quiet"></span>
     <span id="fixChip" class="chip quiet"></span>
+    <button id="targetChip" class="chip target"></button>
   </div>
   <div class="group right">
+    <button id="overlayBtn" class="icon" aria-label="Overlay"></button>
     <button id="findBtn" class="icon" aria-label="Find me"></button>
     <button id="followBtn" class="icon" aria-label="Follow"></button>
     <button id="panelBtn" class="icon" aria-label="Panel"></button>
   </div>
 </header>
 
+<!-- overlay page only -->
+<div id="ovTop"><span id="ovMap"></span><span id="ovTimer"></span><span id="ovTarget"></span></div>
+<div id="ovList"></div>
+<div id="ovEdit">Drag to move · Ctrl+Alt+L to lock</div>
+
 <div id="floors"></div>
 <div id="toast"></div>
+<div id="modal" class="hidden"><div class="sheet" id="sheet"></div></div>
 
 <aside id="panel">
   <nav class="tabs">
     <button data-tab="quests" class="on">Quests</button>
     <button data-tab="layers">Map</button>
-    <button data-tab="settings">Settings</button>
+    <button data-tab="items">Items</button>
+    <button data-tab="hideout">Hideout</button>
+    <button data-tab="journal">Journal</button>
+    <button data-tab="settings" aria-label="Settings" class="gear"></button>
   </nav>
 
   <section id="tab-quests" class="tab on">
@@ -42,23 +53,61 @@
       <button data-f="available">Available <b></b></button>
       <button data-f="all">All <b></b></button>
     </div>
+    <div class="row2">
+      <input id="questSearch" type="search" placeholder="Search quests" autocomplete="off">
+      <select id="questSort">
+        <option value="status">Status</option>
+        <option value="map">Map</option>
+        <option value="trader">Trader</option>
+        <option value="level">Level</option>
+      </select>
+    </div>
     <div id="traderChips" class="traders"></div>
-    <input id="questSearch" type="search" placeholder="Search quests" autocomplete="off">
+    <div class="flags" id="questFlags">
+      <button data-flag="kappa">Kappa</button>
+      <button data-flag="lightkeeper">Lightkeeper</button>
+      <button data-flag="hereOnly">This map</button>
+    </div>
     <div id="questList"></div>
   </section>
 
   <section id="tab-layers" class="tab">
-    <input id="itemSearch" type="search" placeholder="Find loot by name" autocomplete="off">
+    <input id="itemSearch" type="search" placeholder="Find loot on this map" autocomplete="off">
     <div id="itemHits"></div>
     <div id="layerList"></div>
     <div id="styleRow" class="seg small"></div>
+    <div class="row"><span>Cleared spots <b id="clearedCount"></b></span><button id="resetCleared" class="mini">Reset</button></div>
+    <div id="bossList"></div>
+    <div id="keyList"></div>
+  </section>
+
+  <section id="tab-items" class="tab">
+    <input id="itemLookup" type="search" placeholder="Look up any item or key" autocomplete="off">
+    <div id="lookupResults"></div>
+    <div id="itemDetail"></div>
+    <div id="neededBox"></div>
+  </section>
+
+  <section id="tab-hideout" class="tab">
+    <div id="hideoutList"></div>
+  </section>
+
+  <section id="tab-journal" class="tab">
+    <div id="journal"></div>
   </section>
 
   <section id="tab-settings" class="tab">
-    <label class="row"><span>Always on top</span><input type="checkbox" id="onTop"></label>
+    <div class="row"><span>Your level</span><input type="number" id="level" min="1" max="79" placeholder="—"></div>
+    <div class="row"><span>Faction</span><select id="faction"><option value="Any">Either</option><option value="USEC">USEC</option><option value="BEAR">BEAR</option></select></div>
+    <div class="row"><span>Language</span><select id="lang"></select></div>
+    <label class="row"><span>Show locked quests in All</span><input type="checkbox" id="spoilers"></label>
+    <label class="row"><span>Hide finished quests in All</span><input type="checkbox" id="hideDone"></label>
     <label class="row"><span>Follow on new screenshot</span><input type="checkbox" id="followPref"></label>
     <label class="row"><span>Switch map from the game</span><input type="checkbox" id="autoMap"></label>
-    <label class="row"><span>Hide finished quests in All</span><input type="checkbox" id="hideDone"></label>
+    <label class="row"><span>Raid summary after each raid</span><input type="checkbox" id="summaryPref"></label>
+    <label class="row"><span>Always on top</span><input type="checkbox" id="onTop"></label>
+    <div class="row"><span>Overlay</span><button id="overlayToggle" class="mini">Show</button></div>
+    <dl id="hotkeys"></dl>
     <button id="refreshData" class="wide">Update game data</button>
     <dl id="paths"></dl>
     <p class="fine">Map art and data: tarkov.dev. Position: screenshot file names. Quests: the game's logs.</p>
@@ -67,6 +116,7 @@
 
 <script src="/vendor/leaflet.js"></script>
 <script src="/geo.js"></script>
+<script src="/logic.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

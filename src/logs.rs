@@ -23,6 +23,12 @@ pub enum LogEvent {
     Mode { mode: String },
     /// Message type 10 started, 11 failed, 12 finished.
     Task { id: String, status: u8, at: String },
+    /// The raid began (the player can move).
+    RaidStarted { at: String },
+    /// Back in the menus: the profile was reloaded.
+    ProfileLoaded { at: String },
+    /// Matching was aborted or cancelled before a raid.
+    MatchAborted { at: String },
 }
 
 /// A batch from one log folder, with the mode that folder was played in.
@@ -100,6 +106,12 @@ fn parse_line(at: &str, line: &str, out: &mut Vec<LogEvent>) {
         if let Some(c) = re.captures(line) {
             out.push(LogEvent::MapLocation { name_id: c[1].to_string(), at: at.into() });
         }
+    } else if line.contains("|application|GameStarted:") {
+        out.push(LogEvent::RaidStarted { at: at.into() });
+    } else if line.contains("|application|PrepareSelectedProfileLocally") {
+        out.push(LogEvent::ProfileLoaded { at: at.into() });
+    } else if line.contains("Network game matching aborted") || line.contains("Network game matching cancelled") {
+        out.push(LogEvent::MatchAborted { at: at.into() });
     } else if line.contains("Session mode: ") {
         let re = MODE.get_or_init(|| Regex::new(r"Session mode: ([A-Za-z]+)").unwrap());
         if let Some(c) = re.captures(line) {
@@ -308,6 +320,23 @@ mod tests {
                 LogEvent::Mode { mode: "regular".into() },
                 LogEvent::MapLoading { scene: "maps/city_preset.bundle".into(), at: "2026-12-10 18:50:48.069".into() },
                 LogEvent::MapLocation { name_id: "TarkovStreets".into(), at: "2026-12-10 18:50:57.445".into() },
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_raid_lifecycle() {
+        let text = "2026-12-10 19:07:09.862|1.3.5.1.48982|Info|application|GameStarted:71.47(11.56) real:95.71(12.04) diff:24.23\n\
+2026-12-10 19:30:00.000|1.3.5.1.48982|Info|application|PrepareSelectedProfileLocally ProfileId:x AccountId:1\n\
+2026-12-10 18:48:54.007|1.3.5.1.48982|Info|application|Network game matching aborted. ErrorCode: 0\n";
+        let mut out = Vec::new();
+        Parser::default().feed(text, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                LogEvent::RaidStarted { at: "2026-12-10 19:07:09.862".into() },
+                LogEvent::ProfileLoaded { at: "2026-12-10 19:30:00.000".into() },
+                LogEvent::MatchAborted { at: "2026-12-10 18:48:54.007".into() },
             ]
         );
     }

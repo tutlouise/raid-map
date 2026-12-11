@@ -70,7 +70,16 @@
     // Game distance in metres on the ground plane.
     const dist = (a, b) => Math.hypot(a[0] - b[0], a[2] - b[2]);
 
-    const Geo = { rotate, makeCRS, pos, bounds, inBox, floorOf, rotationFor, dist };
+    // Compass bearing in game degrees (the yaw a player would face) from a to b.
+    const bearing = (a, b) => ((((Math.atan2(b[0] - a[0], b[2] - a[2]) * 180) / Math.PI) % 360) + 360) % 360;
+
+    // Where b lies relative to where the player faces: 0 ahead, 90 to the right.
+    const relative = (bear, yaw) => ((((bear - yaw) % 360) + 360) % 360);
+
+    // [lat, lng] back to game x, z.
+    const unpos = (ll) => [ll.lng, ll.lat];
+
+    const Geo = { rotate, makeCRS, pos, unpos, bounds, inBox, floorOf, rotationFor, dist, bearing, relative };
     if (typeof module !== "undefined" && module.exports) module.exports = Geo;
     else root.Geo = Geo;
 })(typeof window !== "undefined" ? window : globalThis);

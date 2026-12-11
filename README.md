@@ -13,6 +13,23 @@ A live map for Escape from Tarkov on your second screen.
   switches and costs, transits, locked doors and their keys, switches, bosses, hazards, mounted
   guns, loose loot (with search by item), containers and PMC spawns, floor by floor.
 
+- **Questie-style tracking:** tick objectives (or count them up), a target arrow with distance and
+  height to the objective you pick (`N` or Ctrl+Alt+N for the next nearest), focus one quest
+  and fade the rest, level colours against your level, Kappa and faction filters, rewards,
+  keys, what a quest needs and what it leads to.
+- **Items:** look up any item or key: flea and trader prices, which quests and hideout levels
+  need it, which quests give it, what it opens and where it spawns loose. A "still needed" list
+  sums what to bring into raid, what to hand in (found in raid marked) and the next hideout
+  level of every station, with your counts.
+- **Hideout:** set your built levels and see each station's next level: items, stations,
+  traders, skills, build time.
+- **Journal:** every raid from the logs with its map, length and quest messages; Kappa and quest
+  progress. A summary after each raid asks about objectives the game doesn't report.
+- **In raid:** a raid timer, an overlay (Ctrl+Alt+M) that shows the map, the target and the
+  nearest objectives over the game without taking focus, Ctrl+Alt+L to move it, Ctrl+Alt+Up and
+  Down to zoom. Spots you've looted can be marked cleared; right-click the map for a pin.
+- Every language tarkov.dev has.
+
 Map pictures, positions and names come from [tarkov.dev](https://tarkov.dev)'s public data,
 cached on disk so the map also works offline.
 
@@ -21,12 +38,15 @@ cached on disk so the map also works offline.
 1. Start `raid-map.exe`. The first start puts it on your second monitor.
 2. Play. Press Print Screen (or whatever Settings › Controls › Make screenshot is bound to) when
    you want to see where you are.
+3. Set your level and faction in Settings, and your built hideout levels in Hideout.
+
+The overlay draws over the game in borderless or windowed mode; exclusive full screen hides it.
 
 ## Build
 
 ```powershell
 cargo test
-node --test ui/geo.test.mjs
+node --test ui/geo.test.mjs ui/logic.test.mjs
 cargo build --release   # target\release\raid-map.exe
 ```
 
@@ -36,7 +56,7 @@ Needs Windows with the WebView2 runtime (part of Windows 11).
 
 | What | Where |
 |---|---|
-| Settings, quest progress | `%APPDATA%\RaidMap` |
+| Settings, quest progress, ticks, pins, hideout, raid journal | `%APPDATA%\RaidMap` |
 | Game data and map cache | `%LOCALAPPDATA%\RaidMap` |
 
 It reads `Documents\Escape from Tarkov\Screenshots` and the game's `Logs` folder and never

@@ -1,11 +1,17 @@
 "use strict";
-/* global L, Geo */
+/* global L, Geo, Logic */
 
+const OVERLAY = new URLSearchParams(location.search).has("overlay");
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const send = (msg) => window.ipc && window.ipc.postMessage(JSON.stringify(msg));
 const itemIcon = (id) => `https://assets.tarkov.dev/${id}-icon.webp`;
+const el = (html) => {
+    const d = document.createElement("div");
+    d.innerHTML = html.trim();
+    return d.firstChild;
+};
 
 const svg = (d, extra = "") => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" ${extra}>${d}</svg>`;
 const GLYPH = {
@@ -26,6 +32,11 @@ const GLYPH = {
     find: svg('<circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor"/><path d="M12 1v4M12 19v4M1 12h4M19 12h4"/>'),
     follow: svg('<path d="M12 3l7 18-7-5-7 5z"/>'),
     panel: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/>'),
+    pin: svg('<path d="M12 21s-6-6.5-6-11a6 6 0 0112 0c0 4.5-6 11-6 11z"/><circle cx="12" cy="10" r="2" fill="currentColor"/>'),
+    arrow: svg('<path d="M12 3l6 15-6-4-6 4z" fill="currentColor"/>'),
+    overlay: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><rect x="12" y="7" width="6" height="6" rx="1" fill="currentColor"/>'),
+    gear: svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>'),
+    check: svg('<path d="M5 12l5 5 9-10"/>'),
 };
 const OBJ_GLYPH = {
     visit: "flag", mark: "target", plantItem: "box", plantQuestItem: "box", questItem: "search", findQuestItem: "search",
@@ -35,6 +46,7 @@ const OBJ_GLYPH = {
 const LAYERS = [
     ["quests", "Quest zones", "var(--peach)"],
     ["questItems", "Quest items", "var(--yellow)"],
+    ["pins", "Your pins", "var(--mauve)"],
     ["extPmc", "PMC extracts", "var(--green)"],
     ["extScav", "Scav extracts", "var(--sky)"],
     ["extShared", "Shared extracts", "var(--teal)"],
@@ -50,20 +62,33 @@ const LAYERS = [
     ["labels", "Labels", "var(--sub0)"],
 ];
 
+const LANGS = [
+    ["en", "English"], ["de", "Deutsch"], ["es", "Español"], ["fr", "Français"], ["it", "Italiano"], ["ja", "日本語"], ["ko", "한국어"],
+    ["pl", "Polski"], ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"], ["cs", "Čeština"], ["hu", "Magyar"], ["ro", "Română"],
+    ["sk", "Slovenčina"], ["tr", "Türkçe"],
+];
+
+const HOTKEY_NAMES = { overlay: "Overlay", lock: "Move overlay", zoomIn: "Zoom in", zoomOut: "Zoom out", next: "Next objective" };
+
 const DEFAULT_PREFS = {
     layers: {
-        quests: true, questItems: true, extPmc: true, extScav: false, extShared: true, transits: true, locks: true,
+        quests: true, questItems: true, pins: true, extPmc: true, extScav: false, extShared: true, transits: true, locks: true,
         switches: true, bosses: true, hazards: true, weapons: false, loose: false, containers: false, spawns: false, labels: true,
     },
     questFilter: "active", traders: [], style: "svg", panel: true, follow: true, autoMap: true, hideDone: true, tab: "quests", lastMap: null,
+    level: null, faction: "Any", lang: "en", spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
 };
+
+const blankState = () => ({ objs: {}, prog: {}, cleared: {}, pins: {}, hideout: {}, have: {}, target: null });
 
 const S = {
     overview: null, mode: "regular", mapId: null, data: null, def: null, map: null,
-    groups: {}, dimmables: [], svgGroups: [], floorTile: null, base: null,
-    fix: null, trail: [], player: null, trailLine: null,
+    groups: {}, dimmables: [], svgGroups: [], floorTile: null, base: null, dots: new Map(),
+    fix: null, trail: [], player: null,
     quests: { states: {}, manual: {} }, prefs: structuredClone(DEFAULT_PREFS),
-    floor: "auto", selTask: null, itemQuery: "", itemPick: null, status: {}, gameMap: null, gameMapLive: false, gameMapAt: null,
+    allState: { regular: blankState(), pve: blankState() }, st: blankState(),
+    floor: "auto", selTask: null, itemQuery: "", itemPick: null, status: {}, gameMap: null, gameMapLive: false,
+    raid: { state: "menu" }, overlay: { shown: false, locked: true }, journey: null, item: null,
 };
 
 /* ---------- messages from the app ---------- */
@@ -71,25 +96,47 @@ const S = {
 window.RM = {
     receive(msg) {
         const d = msg.data;
-        if (msg.kind === "init") onInit(d);
-        else if (msg.kind === "fix") onFix(d, true);
-        else if (msg.kind === "map") onGameMap(d);
-        else if (msg.kind === "quests") onQuests(d);
-        else if (msg.kind === "mode") setMode(d);
+        switch (msg.kind) {
+            case "init": return onInit(d);
+            case "fix": return onFix(d, true);
+            case "map": return onGameMap(d);
+            case "quests": return onQuests(d);
+            case "mode": return setMode(d);
+            case "raid": S.raid = d || { state: "menu" }; return renderStatus();
+            case "raidEnd": return onRaidEnd(d);
+            case "state": return onState(d);
+            case "overlay": return onOverlay(d);
+            case "hotkey": return onHotkey(d);
+            case "journey": S.journey = d; return renderJournal();
+            case "ui": return onUiPush(d);
+        }
     },
 };
 
+function mergePrefs(ui) {
+    if (!ui || typeof ui !== "object") return;
+    S.prefs = {
+        ...structuredClone(DEFAULT_PREFS), ...ui,
+        layers: { ...DEFAULT_PREFS.layers, ...ui.layers }, flags: { ...DEFAULT_PREFS.flags, ...ui.flags },
+    };
+}
+
+const normState = (s) => ({ ...blankState(), ...(s && typeof s === "object" ? s : {}) });
+
 function onInit(d) {
     S.status = d.status || {};
-    if (d.ui && typeof d.ui === "object") {
-        S.prefs = { ...structuredClone(DEFAULT_PREFS), ...d.ui, layers: { ...DEFAULT_PREFS.layers, ...(d.ui.layers || {}) } };
-    }
+    mergePrefs(d.ui);
     S.mode = d.mode || "regular";
     S.trail = (d.trail || []).map(toFix);
     S.fix = d.fix ? toFix(d.fix) : null;
+    S.raid = d.raid || { state: "menu" };
+    S.overlay = d.overlay || S.overlay;
+    for (const m of ["regular", "pve"]) S.allState[m] = normState(d.state && d.state[m]);
+    S.st = S.allState[S.mode];
     if (d.map) noteGameMap(d.map);
-    $("#onTop").checked = !!d.onTop;
+    if (!OVERLAY) $("#onTop").checked = !!d.onTop;
     applyPrefsToUI();
+    onOverlay(S.overlay);
     loadOverview();
 }
 
@@ -98,38 +145,93 @@ const toFix = (f) => ({ p: [f.x, f.y, f.z], yaw: f.yaw, at: f.at });
 function onQuests(d) {
     if (d.mode !== S.mode) return;
     S.quests = { states: d.states || {}, manual: d.manual || {} };
+    refreshQuestViews();
+}
+
+function refreshQuestViews() {
     renderQuests();
     drawQuestMarks();
+    renderTarget();
+    if (OVERLAY) renderOverlayList();
+    else {
+        renderNeeded();
+        if (S.prefs.tab === "journal") renderJournal();
+        if (S.prefs.tab === "items" && S.item) renderItem();
+    }
+}
+
+function onState(d) {
+    S.allState[d.mode] = normState(d.state);
+    if (d.mode !== S.mode) return;
+    S.st = S.allState[d.mode];
+    refreshQuestViews();
+    drawPins();
+    restyleDots();
+    if (!OVERLAY) renderHideout();
+}
+
+function onUiPush(ui) {
+    const lastMap = S.prefs.lastMap;
+    const lang = S.prefs.lang;
+    mergePrefs(ui);
+    S.prefs.lastMap = lastMap;
+    if (!S.map) return;
+    for (const [k] of LAYERS) {
+        if (!S.groups[k]) continue;
+        if (S.prefs.layers[k]) S.groups[k].addTo(S.map);
+        else S.map.removeLayer(S.groups[k]);
+    }
+    if (lang !== S.prefs.lang) loadOverview();
+    else drawQuestMarks();
 }
 
 function setMode(mode) {
     if (!mode || mode === S.mode) return;
+    S.allState[S.mode] = S.st;
     S.mode = mode;
+    S.st = S.allState[mode] || blankState();
     toast(mode === "pve" ? "PvE profile" : "PvP profile");
     loadOverview();
 }
 
+let stateTimer = null;
+function saveState() {
+    S.allState[S.mode] = S.st;
+    clearTimeout(stateTimer);
+    stateTimer = setTimeout(() => send({ cmd: "saveState", mode: S.mode, state: S.st }), 250);
+}
+
 /* ---------- data ---------- */
+
+const apiUrl = (path, extra = "") => `/api/${path}?mode=${S.mode}&lang=${S.prefs.lang || "en"}${extra}`;
 
 let overviewRetry = null;
 async function loadOverview(refresh = false) {
     clearTimeout(overviewRetry);
-    $("#modeChip").textContent = S.mode === "pve" ? "PvE" : "PvP";
+    if (!OVERLAY) $("#modeChip").textContent = S.mode === "pve" ? "PvE" : "PvP";
     try {
-        const r = await fetch(`/api/overview?mode=${S.mode}${refresh ? "&refresh=1" : ""}`);
+        const r = await fetch(apiUrl("overview", refresh ? "&refresh=1" : ""));
         const o = await r.json();
         if (o.error) throw new Error(o.error);
         S.overview = o;
         S.taskById = Object.fromEntries(o.tasks.map((t) => [t.id, t]));
         S.mapById = Object.fromEntries(o.maps.map((m) => [m.id, m]));
-        buildMapPicker();
-        renderTraders();
-        send({ cmd: "quests", mode: S.mode });
-        const first = S.gameMap || S.prefs.lastMap || (o.maps.find((m) => m.normalizedName === "customs") || o.maps[0]).id;
-        await selectMap(S.mapById[first] ? first : o.maps.find((m) => m.key).id, true);
+        S.stationById = Object.fromEntries((o.hideout || []).map((h) => [h.id, h]));
+        if (!OVERLAY) {
+            buildMapPicker();
+            renderTraders();
+        }
+        send({ cmd: "quests", mode: S.mode, lang: S.prefs.lang });
+        const fallback = (o.maps.find((m) => m.normalizedName === "customs") || o.maps.find((m) => m.key) || o.maps[0]).id;
+        const first = S.gameMap || (OVERLAY ? null : S.prefs.lastMap) || fallback;
+        await selectMap(S.mapById[first] && S.mapById[first].key ? first : fallback, true);
+        if (!OVERLAY) {
+            renderHideout();
+            renderNeeded();
+        }
         if (refresh) toast("Game data updated");
     } catch (e) {
-        $("#questList").innerHTML = `<div class="empty">Can't load game data.<br>${esc(e.message)}<br>Retrying…</div>`;
+        if (!OVERLAY) $("#questList").innerHTML = `<div class="empty">Can't load game data.<br>${esc(e.message)}<br>Retrying…</div>`;
         overviewRetry = setTimeout(() => loadOverview(refresh), 15000);
     }
 }
@@ -146,12 +248,14 @@ function buildMapPicker() {
 async function selectMap(id, quiet) {
     if (!id) return;
     S.mapId = id;
-    S.prefs.lastMap = id;
-    savePrefs();
-    $("#mapPick").value = id;
+    if (!OVERLAY) {
+        S.prefs.lastMap = id;
+        savePrefs();
+        $("#mapPick").value = id;
+    }
     let data;
     try {
-        const r = await fetch(`/api/map?mode=${S.mode}&id=${id}`);
+        const r = await fetch(apiUrl("map", `&id=${id}`));
         data = await r.json();
         if (data.error) throw new Error(data.error);
     } catch (e) {
@@ -166,23 +270,32 @@ async function selectMap(id, quiet) {
     renderQuests();
     renderLayers();
     runItemSearch();
+    renderStatus();
+    if (OVERLAY) renderOverlayList();
     if (!quiet) toast(data.name);
 }
 
 /* ---------- the game ---------- */
 
-function resolveGameMap(v) {
-    const e = v && v.event;
+function mapFromEvent(e) {
     if (!e || !S.overview) return null;
     if (e.kind === "mapLoading") return (S.overview.maps.find((m) => m.scenePath === e.scene) || {}).id || null;
     if (e.kind === "mapLocation") return (S.overview.maps.find((m) => (m.nameId || "").toLowerCase() === e.name_id.toLowerCase()) || {}).id || null;
     return null;
 }
 
+function mapFromRecord(r) {
+    if (!S.overview || !r) return null;
+    const byScene = S.overview.maps.find((m) => m.scenePath === r.scene);
+    const byName = r.nameId && S.overview.maps.find((m) => (m.nameId || "").toLowerCase() === String(r.nameId).toLowerCase());
+    const m = byName || byScene;
+    return m ? m.id : null;
+}
+
 function noteGameMap(v) {
     S.pendingGameMap = v;
     S.gameMapLive = !!v.live;
-    const id = resolveGameMap(v);
+    const id = mapFromEvent(v && v.event);
     if (id) {
         S.gameMap = id;
         S.pendingGameMap = null;
@@ -195,8 +308,15 @@ function onGameMap(v) {
     const before = S.gameMap;
     const id = noteGameMap(v);
     S.trail = [];
+    if (v.live && id && v.event.kind === "mapLoading") {
+        // a new raid: spots cleared last raid are full again
+        if (S.st.cleared[id]) {
+            delete S.st.cleared[id];
+            if (!OVERLAY) saveState();
+        }
+    }
     drawPlayer();
-    if (id && S.prefs.autoMap && id !== S.mapId) selectMap(id);
+    if (id && (S.prefs.autoMap || OVERLAY) && id !== S.mapId) selectMap(id);
     else if (id && id !== before) toast(`${S.mapById[id].name} loading`);
 }
 
@@ -206,17 +326,37 @@ function onFix(f, isNew) {
     if (S.trail.length > 400) S.trail.shift();
     drawPlayer();
     if (S.floor === "auto") applyFloor();
-    if (isNew && S.prefs.follow && S.map) S.map.panTo(Geo.pos(S.fix.p), { animate: true, duration: 0.35 });
+    if (isNew && (S.prefs.follow || OVERLAY) && S.map && onGameMapNow()) S.map.panTo(Geo.pos(S.fix.p), { animate: true, duration: 0.35 });
     renderStatus();
+    renderTarget();
+    if (OVERLAY) renderOverlayList();
+    else if (S.selTask || S.prefs.tab === "quests") renderQuests();
+}
+
+const onGameMapNow = () => !S.gameMap || S.gameMap === S.mapId;
+const fixHere = () => (S.fix && onGameMapNow() ? S.fix : null);
+
+function raidText() {
+    const gm = S.gameMap && S.mapById && S.mapById[S.gameMap];
+    if (!gm) return null;
+    if (S.raid.state === "loading") return `${gm.name} · loading`;
+    const c = Logic.raidClock(S.raid, gm.duration, Date.now());
+    if (!c) return gm.name;
+    return `${gm.name} ${Logic.clock(c.left ?? c.elapsed)}`;
 }
 
 function renderStatus() {
-    const raid = $("#raidChip");
     if (S.pendingGameMap && !S.gameMap && S.overview) noteGameMap(S.pendingGameMap);
-    const gm = S.gameMap && S.mapById && S.mapById[S.gameMap];
-    raid.innerHTML = gm ? `<span class="dot"></span>${esc(gm.name)}` : "";
-    raid.className = "chip " + (S.gameMapLive ? "live" : "quiet");
-    raid.style.display = gm ? "" : "none";
+    const text = raidText();
+    const inRaid = S.raid.state === "raid" || S.raid.state === "loading";
+    if (OVERLAY) {
+        $("#ovMap").textContent = text || (S.data ? S.data.name : "");
+        return;
+    }
+    const raid = $("#raidChip");
+    raid.innerHTML = text ? `<span class="dot"></span>${esc(text)}` : "";
+    raid.className = "chip " + (inRaid ? "live" : "quiet");
+    raid.style.display = text ? "" : "none";
     const fc = $("#fixChip");
     if (!S.fix) {
         fc.textContent = "No position";
@@ -244,7 +384,7 @@ function divIcon(cls, glyph, size = 22) {
 
 function addMarker(group, p, cls, glyph, size, popup, extra = {}) {
     const m = L.marker(Geo.pos(p), { icon: divIcon(cls, glyph, size), keyboard: false, riseOnHover: true, ...extra });
-    if (popup) m.bindPopup(popup, { maxWidth: 320, autoPanPadding: [40, 60] });
+    if (popup && !OVERLAY) m.bindPopup(popup, { maxWidth: 320, autoPanPadding: [40, 60] });
     const ref = { layer: m, x: p[0], y: p[1], z: p[2], top: extra.top, bottom: extra.bottom };
     m._dimRef = ref;
     S.dimmables.push(ref);
@@ -253,22 +393,60 @@ function addMarker(group, p, cls, glyph, size, popup, extra = {}) {
     return m;
 }
 
-function addDot(group, p, color, radius, popup) {
+const spotKey = (kind, p) => `${kind}:${p[0]},${p[2]}`;
+const isCleared = (key) => !!(S.st.cleared[S.mapId] || {})[key];
+
+function addDot(group, p, color, radius, popup, key) {
     const c = L.circleMarker(Geo.pos(p), { radius, color: "#11111b", weight: 1, fillColor: color, fillOpacity: 0.95, pane: "loot" });
-    if (popup) c.bindPopup(popup, { maxWidth: 320 });
-    const ref = { layer: c, x: p[0], y: p[1], z: p[2], dot: true };
+    if (popup && !OVERLAY) c.bindPopup(popup, { maxWidth: 320 });
+    const ref = { layer: c, x: p[0], y: p[1], z: p[2], dot: true, color, key };
     c._dimRef = ref;
     S.dimmables.push(ref);
+    if (key) S.dots.set(key, ref);
     c.addTo(group);
+    styleDot(ref);
     return c;
+}
+
+function styleDot(ref) {
+    const cleared = ref.key && isCleared(ref.key);
+    const on = !S.def || !(S.def.layers || []).length || Geo.floorOf(S.def, ref.x, ref.y, ref.z) === (S.currentFloor ?? null);
+    ref.layer.setStyle({
+        fillColor: cleared ? "#585b70" : ref.color,
+        fillOpacity: (on ? 0.95 : 0.25) * (cleared ? 0.6 : 1),
+        opacity: on ? 1 : 0.25,
+    });
+}
+
+function restyleDots() {
+    for (const ref of S.dots.values()) styleDot(ref);
+    if (!OVERLAY) renderClearedCount();
+}
+
+function toggleCleared(key) {
+    const m = (S.st.cleared[S.mapId] = S.st.cleared[S.mapId] || {});
+    if (m[key]) delete m[key];
+    else m[key] = 1;
+    saveState();
+    restyleDots();
+}
+
+function clearButton(div, key) {
+    const acts = el(`<div class="acts"><button data-a="clear">${isCleared(key) ? "Not cleared" : "Cleared"}</button></div>`);
+    acts.addEventListener("click", () => {
+        toggleCleared(key);
+        S.map.closePopup();
+    });
+    div.appendChild(acts);
+    return div;
 }
 
 function addOutline(group, pts, color, opts = {}) {
     if (!pts || pts.length < 3) return null;
     const poly = L.polygon(pts.map((q) => [q[1], q[0]]), {
-        color, weight: 1.5, fillColor: color, fillOpacity: 0.12, dashArray: opts.dash || null, pane: "zones", interactive: !!opts.popup,
+        color, weight: 1.5, fillColor: color, fillOpacity: 0.12, dashArray: opts.dash || null, pane: "zones", interactive: !!opts.popup && !OVERLAY,
     });
-    if (opts.popup) poly.bindPopup(opts.popup, { maxWidth: 320 });
+    if (opts.popup && !OVERLAY) poly.bindPopup(opts.popup, { maxWidth: 320 });
     poly.addTo(group);
     return poly;
 }
@@ -280,10 +458,10 @@ function buildMap() {
     }
     S.groups = {};
     S.dimmables = [];
+    S.dots = new Map();
     S.svgGroups = [];
     S.floorTile = null;
     S.player = null;
-    S.trailLine = null;
     const def = S.def;
     if (!def) {
         $("#map").innerHTML = `<div class="empty" style="padding-top:30vh">No map picture for ${esc(S.data.name)}</div>`;
@@ -295,10 +473,10 @@ function buildMap() {
     const map = L.map("map", {
         crs: Geo.makeCRS(def), zoomControl: false, attributionControl: false, preferCanvas: true,
         minZoom: def.minZoom, maxZoom: def.maxZoom + 1.5, zoomSnap: 0.25, zoomDelta: 0.5, wheelPxPerZoomLevel: 100,
-        maxBounds: bounds.pad(0.6), maxBoundsViscosity: 0.6,
+        maxBounds: bounds.pad(0.6), maxBoundsViscosity: 0.6, dragging: !OVERLAY, scrollWheelZoom: !OVERLAY, doubleClickZoom: !OVERLAY,
     });
     S.map = map;
-    for (const [name, z] of [["zones", 405], ["loot", 420], ["labels", 430], ["player", 660]]) {
+    for (const [name, z] of [["zones", 405], ["loot", 420], ["labels", 430], ["target", 650], ["player", 660]]) {
         map.createPane(name).style.zIndex = z;
     }
     map.getPane("labels").style.pointerEvents = "none";
@@ -306,21 +484,19 @@ function buildMap() {
 
     const useSvg = def.svgPath && (S.prefs.style !== "tile" || !def.tilePath);
     if (useSvg) {
-        const el = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-        el.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+        const svgEl = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+        svgEl.setAttribute("xmlns", "http://www.w3.org/2000/svg");
         const svgBounds = L.latLngBounds(Geo.bounds(def.svgBounds || def.bounds));
-        S.base = L.svgOverlay(el, svgBounds, { interactive: false }).addTo(map);
+        S.base = L.svgOverlay(svgEl, svgBounds, { interactive: false }).addTo(map);
         fetch(`/svg/${def.svgPath.split("/").pop()}`)
             .then((r) => (r.ok ? r.text() : Promise.reject(new Error(r.status))))
             .then((text) => {
-                el.innerHTML = text;
-                const inner = el.children[0];
+                svgEl.innerHTML = text;
+                const inner = svgEl.children[0];
                 if (!inner) return;
-                el.setAttribute("viewBox", inner.getAttribute("viewBox"));
+                svgEl.setAttribute("viewBox", inner.getAttribute("viewBox"));
                 S.svgGroups = [...inner.children].filter((c) => c.nodeName === "g" && c.id);
-                for (const g of S.svgGroups) {
-                    g.isBase = g.id === def.svgLayer || g.dataset.keepWithGroup === def.svgLayer;
-                }
+                for (const g of S.svgGroups) g.isBase = g.id === def.svgLayer || g.dataset.keepWithGroup === def.svgLayer;
                 applyFloor();
             })
             .catch(() => toast("Map picture didn't load"));
@@ -332,26 +508,41 @@ function buildMap() {
 
     for (const [k] of LAYERS) S.groups[k] = L.layerGroup();
     S.groups.hits = L.layerGroup().addTo(map);
+    S.groups.target = L.layerGroup().addTo(map);
     S.groups.playerLayer = L.layerGroup().addTo(map);
     drawStatic();
     drawQuestMarks();
+    drawPins();
     drawLabels();
     for (const [k] of LAYERS) if (S.prefs.layers[k]) S.groups[k].addTo(map);
     map.on("zoomend", scaleLabels);
+    if (!OVERLAY) map.on("contextmenu", newPin);
     scaleLabels();
     renderFloors();
     applyFloor();
     drawPlayer();
-    if (S.fix && S.gameMap === S.mapId) map.setView(Geo.pos(S.fix.p), Math.max(map.getZoom(), def.minZoom + 1.5), { animate: false });
+    renderTarget();
+    const f = fixHere();
+    if (OVERLAY) {
+        const z = Number(localStorage.getItem("ovZoom")) || def.maxZoom - 1;
+        map.setView(f ? Geo.pos(f.p) : bounds.getCenter(), Math.max(def.minZoom, Math.min(def.maxZoom + 1.5, z)), { animate: false });
+        map.on("zoomend", () => localStorage.setItem("ovZoom", String(map.getZoom())));
+    } else if (f) map.setView(Geo.pos(f.p), Math.max(map.getZoom(), def.minZoom + 1.5), { animate: false });
 }
 
 function itemName(id) {
-    const n = S.data.items[id];
+    const n = (S.data && S.data.items[id]) || (S.overview && S.overview.items[id]);
     return n ? n[0] : id;
 }
+function itemShort(id) {
+    const n = (S.data && S.data.items[id]) || (S.overview && S.overview.items[id]);
+    return n ? n[1] : "";
+}
+const itemPrice = (id) => (S.overview && S.overview.items[id] ? S.overview.items[id][2] : null);
+const rub = (n) => (n == null ? "" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M ₽` : n >= 1e3 ? `${Math.round(n / 1e3)}k ₽` : `${n} ₽`);
 
 function itemTile(id, match) {
-    return `<div class="${match ? "match" : ""}"><img loading="lazy" src="${itemIcon(id)}" alt="">${esc(S.data.items[id] ? S.data.items[id][1] : "")}</div>`;
+    return `<div class="${match ? "match" : ""}" data-item="${id}"><img loading="lazy" src="${itemIcon(id)}" alt="">${esc(itemShort(id))}</div>`;
 }
 
 function drawStatic() {
@@ -363,17 +554,21 @@ function drawStatic() {
         const color = k === "extPmc" ? "#a6e3a1" : k === "extScav" ? "#89dceb" : "#94e2d5";
         const needs = e.switches && e.switches.length ? `<div>Needs: ${e.switches.map(esc).join(", ")}</div>` : "";
         const pay = e.item ? `<div>Pay: ${e.count || 1}× ${esc(itemName(e.item))}</div>` : "";
-        const pop = `<div class="pop"><h4>${esc(e.name)}</h4><div class="sub">${esc(e.faction === "shared" ? "PMC and Scav" : e.faction.toUpperCase())} extract</div>${needs}${pay}</div>`;
+        const pop = () => targetable(`<div class="pop"><h4>${esc(e.name)}</h4><div class="sub">${esc(e.faction === "shared" ? "PMC and Scav" : e.faction.toUpperCase())} extract</div>${needs}${pay}</div>`, { p: e.p, label: e.name });
         addOutline(G[k], e.outline, color);
         addMarker(G[k], e.p, cls, "door", 22, pop, { top: e.top, bottom: e.bottom });
     }
     for (const t of d.transits) {
         addOutline(G.transits, t.outline, "#b4befe");
-        addMarker(G.transits, t.p, "transit", "portal", 22, `<div class="pop"><h4>${esc(t.name)}</h4><div class="sub">Transit${t.to ? " to " + esc(t.to) : ""}</div></div>`);
+        addMarker(G.transits, t.p, "transit", "portal", 22, () => targetable(`<div class="pop"><h4>${esc(t.name)}</h4><div class="sub">Transit${t.to ? " to " + esc(t.to) : ""}</div></div>`, { p: t.p, label: t.name }));
     }
     for (const l of d.locks) {
         const name = itemName(l.key);
-        const pop = `<div class="pop"><div class="key"><img src="${itemIcon(l.key)}" alt=""><div><h4>${esc(name)}</h4><div class="sub">${esc(l.type || "door")}${l.power ? " · needs power" : ""}</div></div></div></div>`;
+        const pop = () => {
+            const div = el(`<div class="pop"><div class="key"><img src="${itemIcon(l.key)}" alt=""><div><h4>${esc(name)}</h4><div class="sub">${esc(l.type || "door")}${l.power ? " · needs power" : ""}${itemPrice(l.key) ? " · " + rub(itemPrice(l.key)) : ""}</div></div></div><div class="acts"><button data-a="item">Key info</button></div></div>`);
+            div.addEventListener("click", (ev) => ev.target.dataset.a === "item" && openItem(l.key));
+            return div;
+        };
         addMarker(G.locks, l.p, "lock", "key", 18, pop);
     }
     for (const s of d.switches) addMarker(G.switches, s.p, "switch", "lever", 18, `<div class="pop"><h4>${esc(s.name)}</h4><div class="sub">Switch</div></div>`);
@@ -395,19 +590,40 @@ function drawStatic() {
         if (!(s.sides || []).some((x) => x === "pmc" || x === "all") || !(s.cats || []).includes("player")) continue;
         addDot(G.spawns, s.p, "#a6e3a1", 3.5, `<div class="pop"><h4>PMC spawn</h4></div>`);
     }
-    for (const c of d.containers) addDot(G.containers, c.p, "#9399b2", 3, `<div class="pop"><h4>${esc(c.name)}</h4></div>`);
-    for (const l of d.loose) {
-        addDot(G.loose, l.p, "#f5c2e7", 3.5, () => lootPopup(l));
+    for (const c of d.containers) {
+        const key = spotKey("c", c.p);
+        addDot(G.containers, c.p, "#9399b2", 3, () => clearButton(el(`<div class="pop"><h4>${esc(c.name)}</h4></div>`), key), key);
     }
+    for (const l of d.loose) {
+        const key = spotKey("l", l.p);
+        addDot(G.loose, l.p, "#f5c2e7", 3.5, () => clearButton(lootPopup(l), key), key);
+    }
+}
+
+// A popup with a "Target" button for any place.
+function targetable(html, t) {
+    const div = el(html);
+    const acts = el(`<div class="acts"><button>Target</button></div>`);
+    acts.addEventListener("click", () => {
+        setTarget({ map: S.mapId, p: t.p, label: t.label });
+        S.map.closePopup();
+    });
+    div.appendChild(acts);
+    return div;
 }
 
 function lootPopup(l, q = S.itemQuery) {
     const ql = q.toLowerCase();
     const items = [...l.items].sort((a, b) => (matchItem(b, ql) ? 1 : 0) - (matchItem(a, ql) ? 1 : 0));
-    return `<div class="pop"><h4>Loose loot</h4><div class="sub">${l.items.length} possible item${l.items.length === 1 ? "" : "s"}</div><div class="items">${items
+    const div = el(`<div class="pop"><h4>Loose loot</h4><div class="sub">${l.items.length} possible item${l.items.length === 1 ? "" : "s"}</div><div class="items">${items
         .slice(0, 60)
         .map((id) => itemTile(id, ql && matchItem(id, ql)))
-        .join("")}</div></div>`;
+        .join("")}</div></div>`);
+    div.addEventListener("click", (ev) => {
+        const t = ev.target.closest("[data-item]");
+        if (t) openItem(t.dataset.item);
+    });
+    return div;
 }
 
 function matchItem(id, ql) {
@@ -431,8 +647,8 @@ function drawLabels() {
         m._dimRef = ref;
         if (l.top !== undefined || l.bottom !== undefined) S.dimmables.push(ref);
         m.on("add", () => {
-            const el = m.getElement();
-            if (el) el.firstChild.style.translate = "-50% -50%";
+            const e = m.getElement();
+            if (e) e.firstChild.style.translate = "-50% -50%";
             dimOne(ref);
             scaleLabels();
         });
@@ -444,35 +660,159 @@ function scaleLabels() {
     if (!S.map || !S.def) return;
     const z = S.map.getZoom() - S.def.minZoom;
     const k = Math.pow(1.6, z);
-    for (const el of $$(".lbl", S.map.getContainer())) {
-        el.style.fontSize = `${Math.max(8, Math.min(40, (el.dataset.size / 100) * 9 * k))}px`;
+    for (const e of $$(".lbl", S.map.getContainer())) {
+        e.style.fontSize = `${Math.max(8, Math.min(40, (e.dataset.size / 100) * 9 * k))}px`;
     }
+}
+
+/* ---------- pins ---------- */
+
+function newPin(e) {
+    const [x, z] = Geo.unpos(e.latlng);
+    const f = fixHere();
+    const y = f ? f.p[1] : 0;
+    const div = el(`<div class="pop"><h4>New pin</h4><input class="note" maxlength="60" placeholder="Note"><div class="acts"><button>Save</button></div></div>`);
+    const input = $("input", div);
+    const save = () => {
+        const list = (S.st.pins[S.mapId] = S.st.pins[S.mapId] || []);
+        list.push({ p: [Math.round(x * 100) / 100, Math.round(y * 100) / 100, Math.round(z * 100) / 100], note: input.value.trim() });
+        saveState();
+        drawPins();
+        S.map.closePopup();
+    };
+    $("button", div).addEventListener("click", save);
+    input.addEventListener("keydown", (ev) => ev.key === "Enter" && save());
+    L.popup({ maxWidth: 260 }).setLatLng(e.latlng).setContent(div).openOn(S.map);
+    setTimeout(() => input.focus(), 30);
+}
+
+function drawPins() {
+    if (!S.groups.pins) return;
+    S.groups.pins.clearLayers();
+    (S.st.pins[S.mapId] || []).forEach((pin, i) => {
+        const pop = () => {
+            const div = el(`<div class="pop"><h4>${esc(pin.note || "Pin")}</h4><div class="acts"><button data-a="target">Target</button><button data-a="del">Delete</button></div></div>`);
+            div.addEventListener("click", (ev) => {
+                const a = ev.target.dataset.a;
+                if (a === "target") setTarget({ map: S.mapId, p: pin.p, label: pin.note || "Pin" });
+                if (a === "del") {
+                    S.st.pins[S.mapId].splice(i, 1);
+                    saveState();
+                    drawPins();
+                }
+                S.map.closePopup();
+            });
+            return div;
+        };
+        addMarker(S.groups.pins, pin.p, "pin", "pin", 22, pop);
+    });
+    if (!OVERLAY) renderLayers();
+}
+
+/* ---------- target (the arrow) ---------- */
+
+function setTarget(t) {
+    S.st.target = t;
+    saveState();
+    renderTarget();
+    if (t && S.map && t.map === S.mapId && !OVERLAY) {
+        const f = fixHere();
+        const pts = [Geo.pos(t.p)].concat(f ? [Geo.pos(f.p)] : []);
+        if (pts.length > 1) S.map.flyToBounds(L.latLngBounds(pts).pad(0.35), { maxZoom: S.def.maxZoom - 0.5, duration: 0.5 });
+        else S.map.flyTo(pts[0], Math.max(S.map.getZoom(), S.def.maxZoom - 1), { duration: 0.5 });
+    }
+}
+
+function targetInfo() {
+    const t = S.st.target;
+    if (!t) return null;
+    const f = S.fix && (!S.gameMap || S.gameMap === t.map) ? S.fix : null;
+    if (!f) return { t, d: null };
+    const d = Geo.dist(f.p, t.p);
+    const bear = Geo.bearing(f.p, t.p);
+    const rot = f.yaw === null || f.yaw === undefined ? null : Geo.relative(bear, f.yaw);
+    return { t, d, dy: t.p[1] - f.p[1], rot };
+}
+
+function targetHtml(info) {
+    if (!info) return "";
+    const { t, d, dy, rot } = info;
+    const arrow = rot === null || rot === undefined ? "" : `<span class="arr" style="transform:rotate(${rot}deg)">${GLYPH.arrow}</span>`;
+    const h = dy !== undefined && Math.abs(dy) >= 3 ? ` ${dy > 0 ? "▲" : "▼"}${Math.round(Math.abs(dy))}` : "";
+    const dist = d === null ? "" : `<b>${Math.round(d)} m${h}</b>`;
+    return `${arrow}${dist}<span class="tl">${esc(t.label || "")}</span>`;
+}
+
+function renderTarget() {
+    const info = targetInfo();
+    if (OVERLAY) $("#ovTarget").innerHTML = targetHtml(info);
+    else {
+        const chip = $("#targetChip");
+        chip.innerHTML = info ? targetHtml(info) + '<span class="x" data-clear="1">×</span>' : "";
+        chip.style.display = info ? "" : "none";
+    }
+    if (!S.groups.target) return;
+    S.groups.target.clearLayers();
+    const t = S.st.target;
+    if (!t || t.map !== S.mapId) return;
+    L.circleMarker(Geo.pos(t.p), { radius: 13, color: "#cba6f7", weight: 2.5, fill: false, pane: "target", interactive: false, className: "tgt-ring" }).addTo(S.groups.target);
+    const f = fixHere();
+    if (f) {
+        L.polyline([Geo.pos(f.p), Geo.pos(t.p)], { color: "#cba6f7", weight: 2, opacity: 0.8, dashArray: "6 8", pane: "target", interactive: false }).addTo(S.groups.target);
+    }
+}
+
+// Open marks on the map you are on: objectives of active quests not yet ticked.
+function openMarks() {
+    if (!S.data) return [];
+    return S.data.quests.filter((q) => taskState(q.task) === "active" && !S.st.objs[q.obj]);
+}
+
+function cycleTarget() {
+    if (!S.data) return;
+    if (S.gameMap && S.gameMap !== S.mapId) return toast("Open the map you're on first");
+    const cur = S.st.target && S.st.target.obj ? S.st.target : null;
+    const next = Logic.nextTarget(openMarks(), S.fix ? S.fix.p : null, cur);
+    if (!next) return toast("No open objectives on this map");
+    const t = S.taskById[next.task];
+    setTarget({ map: S.mapId, p: next.p, label: t ? t.name : "", task: next.task, obj: next.obj });
 }
 
 /* ---------- quests ---------- */
 
 const taskState = (id) => S.quests.states[id] || null;
 
-function isAvailable(t) {
-    const st = taskState(t.id);
-    if (st) return st === "active";
-    return (t.requires || []).every((r) => taskState(r) === "done");
+function flagsOk(t) {
+    const f = S.prefs.flags;
+    if (f.kappa && !t.kappa) return false;
+    if (f.lightkeeper && !t.lightkeeper) return false;
+    if (f.hereOnly && !onMapTask(t)) return false;
+    return Logic.factionOk(t, S.prefs);
 }
 
 function passFilter(t, f = S.prefs.questFilter) {
     const st = taskState(t.id);
     if (f === "active") return st === "active";
-    if (f === "available") return st === "active" || (!st && isAvailable(t));
-    return !(S.prefs.hideDone && (st === "done" || st === "failed"));
+    if (f === "available") return Logic.available(t, S.quests.states, S.prefs);
+    if (S.prefs.hideDone && (st === "done" || st === "failed")) return false;
+    if (!S.prefs.spoilers && !st && !Logic.unlocked(t, S.quests.states)) return false;
+    return true;
 }
 
-function passTrader(t) {
-    return !S.prefs.traders.length || S.prefs.traders.includes(t.trader);
-}
+const passTrader = (t) => !S.prefs.traders.length || S.prefs.traders.includes(t.trader);
 
 function visibleTasks() {
     if (!S.overview) return [];
-    return S.overview.tasks.filter((t) => passFilter(t) && passTrader(t));
+    return S.overview.tasks.filter((t) => passFilter(t) && passTrader(t) && flagsOk(t));
+}
+
+function onMapTask(t) {
+    return t.objectives.some((o) => (o.maps || []).includes(S.mapId)) || (S.data && S.data.quests.some((q) => q.task === t.id));
+}
+
+function mapsOf(t) {
+    const ids = new Set(t.objectives.flatMap((o) => o.maps || []));
+    return [...ids].map((id) => (S.mapById[id] || {}).name).filter(Boolean);
 }
 
 function drawQuestMarks() {
@@ -480,10 +820,12 @@ function drawQuestMarks() {
     S.groups.quests.clearLayers();
     S.groups.questItems.clearLayers();
     S.dimmables = S.dimmables.filter((r) => !r.quest);
-    const visible = new Set(visibleTasks().map((t) => t.id));
+    const visible = new Set(OVERLAY ? S.overview.tasks.filter((t) => taskState(t.id) === "active").map((t) => t.id) : visibleTasks().map((t) => t.id));
     if (S.selTask) visible.add(S.selTask);
     for (const q of S.data.quests) {
         if (!visible.has(q.task)) continue;
+        const ticked = !!S.st.objs[q.obj];
+        if (ticked && q.task !== S.selTask) continue;
         const t = S.taskById[q.task];
         if (!t) continue;
         const o = t.objectives.find((x) => x.id === q.obj) || {};
@@ -493,33 +835,66 @@ function drawQuestMarks() {
         if (!isItem) addOutline(group, q.outline, "#fab387", { dash: "5 4" });
         const m = addMarker(group, q.p, isItem ? "qitem" : "quest", OBJ_GLYPH[q.kind] || "dot", isItem ? 18 : 22, pop, { top: q.top, bottom: q.bottom });
         m._dimRef.quest = true;
-        m._task = q.task;
-        if (S.selTask) m.on("add", () => m.getElement() && m.getElement().firstChild.classList.toggle("hl", q.task === S.selTask));
+        const sel = q.task === S.selTask;
+        m.on("add", () => {
+            const e = m.getElement() && m.getElement().firstChild;
+            if (!e) return;
+            e.classList.toggle("hl", sel);
+            e.classList.toggle("faded", (!!S.selTask && !sel) || ticked);
+        });
     }
-    renderLayers();
+    if (!OVERLAY) renderLayers();
 }
 
 function traderOf(t) {
     return (S.overview.traders || {})[t.trader] || { name: "", image: "" };
 }
 
+function rewardsLine(t) {
+    const r = t.rewards || {};
+    const parts = [];
+    if (t.xp) parts.push(`${t.xp.toLocaleString()} XP`);
+    for (const [tid, s] of r.standing || []) parts.push(`${((S.overview.traders[tid] || {}).name || "")} ${s > 0 ? "+" : ""}${s}`);
+    return parts.join(" · ");
+}
+
 function questPopup(t, o, q) {
     const st = taskState(t.id);
     const tr = traderOf(t);
+    const ticked = !!S.st.objs[o.id];
     const item = q.item ? `<div class="key" style="margin:6px 0"><img src="${itemIcon(q.item)}" alt=""><b>${esc(itemName(q.item))}</b></div>` : "";
-    const div = document.createElement("div");
-    div.className = "pop";
-    div.innerHTML = `<h4>${esc(t.name)}</h4><div class="sub">${esc(tr.name)}${st ? " · " + st : ""}</div>${item}<div>${esc(o.text || "")}</div>
-      <div class="acts">${st === "done" ? "" : '<button data-a="done">Done</button>'}${st === "active" ? "" : '<button data-a="active">Active</button>'}${t.wiki ? '<button data-a="wiki">Wiki</button>' : ""}</div>`;
+    const div = el(`<div class="pop"><h4>${esc(t.name)}</h4><div class="sub">${esc(tr.name)}${st ? " · " + st : ""}${rewardsLine(t) ? " · " + esc(rewardsLine(t)) : ""}</div>${item}<div>${esc(o.text || "")}</div>
+      <div class="acts"><button data-a="target">Target</button>${st === "active" ? `<button data-a="tick">${ticked ? "Not done" : "Objective done"}</button>` : ""}${
+          st === "done" ? "" : '<button data-a="done">Quest done</button>'
+      }${st === "active" || st === "done" ? "" : '<button data-a="active">Active</button>'}${t.wiki ? '<button data-a="wiki">Wiki</button>' : ""}</div></div>`);
     div.addEventListener("click", (ev) => {
         const a = ev.target.dataset.a;
+        if (!a) return;
         if (a === "wiki") send({ cmd: "open", url: t.wiki });
-        else if (a) {
-            setQuest(t.id, a);
-            S.map.closePopup();
-        }
+        else if (a === "target") setTarget({ map: S.mapId, p: q.p, label: t.name, task: t.id, obj: o.id });
+        else if (a === "tick") tickObjective(o.id);
+        else setQuest(t.id, a);
+        S.map.closePopup();
     });
     return div;
+}
+
+// Click counts one up, right-click one down; the last one ticks the objective.
+function countObjective(id, max, d) {
+    const n = Math.max(0, Math.min(max, (S.st.prog[id] || 0) + d));
+    if (n) S.st.prog[id] = n;
+    else delete S.st.prog[id];
+    if (n >= max) return tickObjective(id);
+    saveState();
+    refreshQuestViews();
+}
+
+function tickObjective(id) {
+    if (S.st.objs[id]) delete S.st.objs[id];
+    else S.st.objs[id] = 1;
+    if (S.st.target && S.st.target.obj === id && S.st.objs[id]) S.st.target = null;
+    saveState();
+    refreshQuestViews();
 }
 
 function setQuest(id, state) {
@@ -535,77 +910,159 @@ function renderTraders() {
         .join("");
 }
 
-function objHere(t) {
-    const counts = {};
-    if (S.data) for (const q of S.data.quests) if (q.task === t.id) counts[q.obj] = (counts[q.obj] || 0) + 1;
-    return counts;
+function nearestMark(taskId, objId) {
+    const f = fixHere();
+    let best = null;
+    for (const q of (S.data && S.data.quests) || []) {
+        if (q.task !== taskId || q.obj !== objId) continue;
+        const d = f ? Geo.dist(f.p, q.p) : 0;
+        if (!best || d < best.d) best = { q, d };
+    }
+    return best;
 }
 
 function renderQuests() {
-    if (!S.overview) return;
+    if (!S.overview || OVERLAY) return;
     for (const b of $$("#questFilter button")) {
         const f = b.dataset.f;
         b.classList.toggle("on", f === S.prefs.questFilter);
-        $("b", b).textContent = S.overview.tasks.filter((t) => passFilter(t, f) && passTrader(t)).length;
+        $("b", b).textContent = S.overview.tasks.filter((t) => passFilter(t, f) && passTrader(t) && flagsOk(t)).length;
     }
+    for (const b of $$("#questFlags button")) {
+        b.classList.toggle("on", !!S.prefs.flags[b.dataset.flag]);
+        if (b.dataset.flag !== "hereOnly") b.style.display = S.overview.tasks.some((t) => t[b.dataset.flag]) ? "" : "none";
+    }
+    $("#questSort").value = S.prefs.sort;
     const query = $("#questSearch").value.trim().toLowerCase();
     let tasks = visibleTasks();
-    if (query) tasks = tasks.filter((t) => t.name.toLowerCase().includes(query) || t.objectives.some((o) => (o.text || "").toLowerCase().includes(query)));
-    const here = [];
-    const away = [];
-    for (const t of tasks) {
-        const onMap = t.objectives.some((o) => (o.maps || []).includes(S.mapId)) || (S.data && S.data.quests.some((q) => q.task === t.id));
-        (onMap ? here : away).push(t);
+    if (query) {
+        tasks = tasks.filter(
+            (t) =>
+                t.name.toLowerCase().includes(query) ||
+                t.objectives.some((o) => (o.text || "").toLowerCase().includes(query) || (o.items || []).some((i) => itemName(i).toLowerCase().includes(query))),
+        );
     }
-    const rank = { active: 0, null: 1, done: 2, failed: 3 };
-    const sort = (a, b) => (rank[taskState(a.id)] ?? 1) - (rank[taskState(b.id)] ?? 1) || (a.minLevel || 0) - (b.minLevel || 0) || a.name.localeCompare(b.name);
-    here.sort(sort);
-    away.sort(sort);
     const list = $("#questList");
-    if (!here.length && !away.length) {
+    if (!tasks.length) {
         const f = S.prefs.questFilter;
-        list.innerHTML = `<div class="empty">${
-            f === "active" ? "No active quests.<br>They appear when the game logs them starting, or set one with ⋯ in All." : "Nothing matches."
-        }</div>`;
+        list.innerHTML = `<div class="empty">${f === "active" ? "No active quests.<br>They appear when the game logs them starting, or set one with ⋯ in All." : "Nothing matches."}</div>`;
         return;
     }
+    const rank = { active: 0, null: 1, done: 2, failed: 3 };
+    const byStatus = (a, b) => (rank[taskState(a.id)] ?? 1) - (rank[taskState(b.id)] ?? 1) || (a.minLevel || 0) - (b.minLevel || 0) || a.name.localeCompare(b.name);
     const mapName = S.data ? S.data.name : "";
-    list.innerHTML =
-        (here.length ? `<div class="qhead">On ${esc(mapName)} · ${here.length}</div>` + here.map((t) => questCard(t, true)).join("") : "") +
-        (away.length ? `<div class="qhead">Other maps · ${away.length}</div>` + away.slice(0, 250).map((t) => questCard(t, false)).join("") : "");
+    const sort = S.prefs.sort;
+    const groupOf = (t) => {
+        if (sort === "map") return mapsOf(t)[0] || "Any map";
+        if (sort === "trader") return traderOf(t).name;
+        if (sort === "level") return t.minLevel ? `Level ${Math.floor((t.minLevel - 1) / 10) * 10 + 1}–${Math.floor((t.minLevel - 1) / 10) * 10 + 10}` : "Any level";
+        return onMapTask(t) ? `On ${mapName}` : "Other maps";
+    };
+    const groups = new Map();
+    for (const t of tasks) {
+        const g = groupOf(t);
+        if (!groups.has(g)) groups.set(g, []);
+        groups.get(g).push(t);
+    }
+    let keys = [...groups.keys()];
+    if (sort === "status") keys.sort((a, b) => (a === "Other maps") - (b === "Other maps"));
+    else if (sort === "level") keys.sort((a, b) => (parseInt(a.slice(6)) || 0) - (parseInt(b.slice(6)) || 0));
+    else keys.sort((a, b) => a.localeCompare(b));
+    list.innerHTML = keys
+        .map((k) => {
+            const ts = groups.get(k).sort(sort === "level" ? (a, b) => (a.minLevel || 0) - (b.minLevel || 0) || byStatus(a, b) : byStatus);
+            return `<div class="qhead">${esc(k)} · ${ts.length}</div>` + ts.slice(0, 200).map((t) => questCard(t, onMapTask(t))).join("");
+        })
+        .join("");
+}
+
+function objRow(t, o, active) {
+    const mk = nearestMark(t.id, o.id);
+    const ticked = !!S.st.objs[o.id];
+    const away = !mk && (o.maps || []).length && !(o.maps || []).includes(S.mapId);
+    const g = GLYPH[OBJ_GLYPH[o.type] || "dot"];
+    const f = fixHere();
+    const go = mk ? `<button class="go" data-obj="${o.id}" data-task="${t.id}">${f ? `${Math.round(mk.d)} m` : "Show"}</button>` : "";
+    const items = (o.items || []).length && /giveItem|findItem|plantItem/.test(o.type)
+        ? `<img class="oi" src="${itemIcon(o.items[0])}" alt="" data-item="${o.items[0]}">`
+        : o.markerItem ? `<img class="oi" src="${itemIcon(o.markerItem)}" alt="" data-item="${o.markerItem}">` : "";
+    const tick = active ? `<button class="tick ${ticked ? "on" : ""}" data-tick="${o.id}">${ticked ? GLYPH.check : ""}</button>` : `<span class="k">${g}</span>`;
+    const n = o.count || 1;
+    const counter = active && n > 1 && !ticked ? `<button class="count" data-count="${o.id}" data-max="${n}">${S.st.prog[o.id] || 0}/${n}</button>` : "";
+    return `<div class="obj ${mk ? "here" : away ? "away" : ""} ${ticked ? "ticked" : ""}">${tick}${items}<span class="t">${esc(o.text)}${o.fir ? ' <span class="fir">FIR</span>' : ""}${
+        o.optional ? ' <span class="opt">optional</span>' : ""
+    }</span>${counter}${go}</div>`;
 }
 
 function questCard(t, onMap) {
     const st = taskState(t.id);
     const tr = traderOf(t);
-    const pill = st ? `<span class="pill ${st}">${st === "active" ? "Active" : st === "done" ? "Done" : "Failed"}</span>` : isAvailable(t) ? `<span class="pill avail">Available</span>` : "";
-    const tags = [tr.name, t.minLevel ? `Lv ${t.minLevel}` : "", t.kappa ? "Kappa" : "", t.lightkeeper ? "Lightkeeper" : ""].filter(Boolean).join(" · ");
-    let objs = "";
-    if (onMap || S.selTask === t.id) {
-        const counts = objHere(t);
-        objs = `<div class="objs">${t.objectives
-            .map((o) => {
-                const n = counts[o.id] || 0;
-                const away = !n && !(o.maps || []).includes(S.mapId) && (o.maps || []).length;
-                const g = GLYPH[OBJ_GLYPH[o.type] || "dot"];
-                return `<div class="obj ${n ? "here" : away ? "away" : ""}"><span class="k">${g}</span><span>${esc(o.text)}${
-                    o.optional ? ' <span class="opt">optional</span>' : ""
-                }</span>${n ? `<button class="go" data-obj="${o.id}" data-task="${t.id}">${n}</button>` : ""}</div>`;
-            })
-            .join("")}</div>`;
+    const active = st === "active";
+    const pill = st ? `<span class="pill ${st}">${st === "active" ? "Active" : st === "done" ? "Done" : "Failed"}</span>` : Logic.unlocked(t, S.quests.states) ? `<span class="pill avail">Available</span>` : `<span class="pill locked">Locked</span>`;
+    const tags = [tr.name, t.minLevel ? `Lv ${t.minLevel}` : "", t.kappa ? "Kappa" : "", t.lightkeeper ? "Lightkeeper" : "", t.faction && t.faction !== "Any" ? t.faction : ""].filter(Boolean).join(" · ");
+    const sel = S.selTask === t.id;
+    let body = "";
+    if (onMap || sel || active) {
+        const done = t.objectives.filter((o) => S.st.objs[o.id]).length;
+        const prog = active && done ? `<div class="prog"><i style="width:${(100 * done) / t.objectives.length}%"></i></div>` : "";
+        body = prog + `<div class="objs">${t.objectives.map((o) => objRow(t, o, active)).join("")}</div>`;
+        if (!onMap && !sel) body += `<div class="obj away"><span>${esc(mapsOf(t).join(", "))}</span></div>`;
     } else {
-        const maps = [...new Set(t.objectives.flatMap((o) => o.maps || []))].map((id) => (S.mapById[id] || {}).name).filter(Boolean);
-        if (maps.length) objs = `<div class="obj away"><span>${esc(maps.join(", "))}</span></div>`;
+        const maps = mapsOf(t);
+        if (maps.length) body = `<div class="obj away"><span>${esc(maps.join(", "))}</span></div>`;
     }
-    return `<div class="quest ${S.selTask === t.id ? "sel" : ""}" data-id="${t.id}">
-      <div class="top"><img src="${esc(tr.image || "")}" alt=""><div class="name">${esc(t.name)}<small>${esc(tags)}</small></div>${pill}<button class="more" data-menu="${t.id}">⋯</button></div>${objs}</div>`;
+    if (sel) body += questDetail(t);
+    return `<div class="quest ${sel ? "sel" : ""} ${st || ""}" data-id="${t.id}">
+      <div class="top"><img src="${esc(tr.image || "")}" alt=""><div class="name">${esc(t.name)}<small class="${levelClass(t)}">${esc(tags)}</small></div>${pill}<button class="more" data-menu="${t.id}">⋯</button></div>${body}</div>`;
 }
 
-function selectTask(id) {
-    S.selTask = S.selTask === id ? null : id;
+// Like Questie's level colours: red above your level, yellow at it, grey far below.
+function levelClass(t) {
+    const me = S.prefs.level;
+    if (!me || !t.minLevel || taskState(t.id)) return "";
+    if (t.minLevel > me) return "lv-high";
+    if (t.minLevel >= me - 2) return "lv-even";
+    if (t.minLevel < me - 15) return "lv-low";
+    return "";
+}
+
+function questDetail(t) {
+    const out = [];
+    const req = (t.requires || []).map((id) => S.taskById[id]).filter(Boolean);
+    if (req.length) {
+        out.push(`<div class="dh">Needs</div><div class="links">${req.map((r) => `<button data-quest="${r.id}" class="${taskState(r.id) || ""}">${esc(r.name)}</button>`).join("")}</div>`);
+    }
+    const lv = (t.traderRequirements || []).filter((r) => r.requirementType === "level" || r.requirementType === "loyaltyLevel");
+    if (lv.length) out.push(`<div class="dl">${lv.map((r) => `${esc((S.overview.traders[r.trader] || {}).name || "")} LL${r.value}`).join(" · ")}</div>`);
+    const keys = (t.keys || []).flatMap((k) => k.keys || []);
+    if (keys.length) {
+        out.push(`<div class="dh">Keys</div><div class="chips">${[...new Set(keys)].map((id) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${esc(itemShort(id) || itemName(id))}</button>`).join("")}</div>`);
+    }
+    const r = t.rewards || {};
+    const line = rewardsLine(t);
+    const items = (r.items || []).map(([id, n]) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${n > 1 ? n.toLocaleString() + " " : ""}${esc(itemShort(id))}</button>`).join("");
+    const skills = (r.skills || []).map(([n, l]) => `${esc(n)} +${l}`).join(" · ");
+    const unlocks = (r.unlocks || []).map(([id]) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${esc(itemShort(id))}</button>`).join("");
+    if (line || items || skills || unlocks) {
+        out.push(`<div class="dh">Rewards</div>${line ? `<div class="dl">${esc(line)}</div>` : ""}${skills ? `<div class="dl">${skills}</div>` : ""}${items ? `<div class="chips">${items}</div>` : ""}${
+            unlocks ? `<div class="dl">Unlocks</div><div class="chips">${unlocks}</div>` : ""
+        }`);
+    }
+    const next = Logic.leadsTo(S.overview.tasks, t.id);
+    if (next.length) out.push(`<div class="dh">Leads to</div><div class="links">${next.map((n) => `<button data-quest="${n.id}" class="${taskState(n.id) || ""}">${esc(n.name)}</button>`).join("")}</div>`);
+    if (t.wiki) out.push(`<div class="acts"><button data-wiki="${esc(t.wiki)}">Wiki</button></div>`);
+    return `<div class="detail">${out.join("")}</div>`;
+}
+
+function selectTask(id, keep) {
+    S.selTask = keep ? id : S.selTask === id ? null : id;
     drawQuestMarks();
     renderQuests();
-    if (S.selTask) flyToMarks((q) => q.task === id);
+    if (S.selTask) {
+        flyToMarks((q) => q.task === id);
+        const card = $(`.quest[data-id="${id}"]`);
+        if (card) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
 }
 
 function flyToMarks(pred) {
@@ -626,6 +1083,7 @@ function openMenu(id, x, y) {
     const opts = [
         st !== "active" && ["active", "Mark active"],
         st !== "done" && ["done", "Mark done"],
+        st !== "failed" && st && ["failed", "Mark failed"],
         st && ["todo", "Not started"],
         manual && ["reset", "Use game's state"],
         t.wiki && ["wiki", "Wiki"],
@@ -679,9 +1137,7 @@ function drawPlayer() {
     const g = S.groups.playerLayer;
     g.clearLayers();
     S.player = null;
-    if (!S.fix) return;
-    const onThisMap = !S.gameMap || S.gameMap === S.mapId;
-    if (!onThisMap) return;
+    if (!S.fix || !onGameMapNow()) return;
     const raid = S.trail.filter((f) => f.at >= S.fix.at - 45 * 60 * 1000);
     if (raid.length > 1) {
         L.polyline(raid.map((f) => Geo.pos(f.p)), { color: "#cba6f7", weight: 2.5, opacity: 0.55, dashArray: "2 7", lineCap: "round", pane: "player", interactive: false }).addTo(g);
@@ -689,16 +1145,16 @@ function drawPlayer() {
     }
     const rot = S.fix.yaw === null || S.fix.yaw === undefined ? null : Geo.rotationFor(S.def, S.fix.yaw);
     const old = Date.now() - S.fix.at > 10 * 60 * 1000;
-    S.player = L.marker(Geo.pos(S.fix.p), { icon: playerIcon(rot, old), pane: "player", keyboard: false, zIndexOffset: 1000 })
-        .bindPopup(() => `<div class="pop"><h4>You</h4><div class="sub">Height ${S.fix.p[1].toFixed(1)} m${floorName() ? " · " + esc(floorName()) : ""}</div>${nearestExtracts()}</div>`)
-        .addTo(g);
+    S.player = L.marker(Geo.pos(S.fix.p), { icon: playerIcon(rot, old), pane: "player", keyboard: false, zIndexOffset: 1000 });
+    if (!OVERLAY) S.player.bindPopup(() => `<div class="pop"><h4>You</h4><div class="sub">Height ${S.fix.p[1].toFixed(1)} m${floorName() ? " · " + esc(floorName()) : ""}</div>${nearestExtracts()}</div>`);
+    S.player.addTo(g);
 }
 
 /* ---------- floors ---------- */
 
 function activeFloor() {
     if (!S.def) return null;
-    if (S.floor === "auto") return S.fix && (!S.gameMap || S.gameMap === S.mapId) ? Geo.floorOf(S.def, S.fix.p[0], S.fix.p[1], S.fix.p[2]) : null;
+    if (S.floor === "auto") return fixHere() ? Geo.floorOf(S.def, S.fix.p[0], S.fix.p[1], S.fix.p[2]) : null;
     return S.floor === "ground" ? null : S.floor;
 }
 const floorName = () => activeFloor();
@@ -706,7 +1162,7 @@ const floorName = () => activeFloor();
 function renderFloors() {
     const box = $("#floors");
     const layers = (S.def && S.def.layers) || [];
-    if (!layers.length) {
+    if (!layers.length || OVERLAY) {
         box.innerHTML = "";
         return;
     }
@@ -747,17 +1203,15 @@ function applyFloor() {
 }
 
 function dimOne(ref) {
-    if (!ref || !S.def || !(S.def.layers || []).length) return;
+    if (!ref || !S.def) return;
+    if (ref.dot) return styleDot(ref);
+    if (!(S.def.layers || []).length) return;
     const on = Geo.floorOf(S.def, ref.x, ref.y, ref.z, ref.top, ref.bottom) === (S.currentFloor ?? null);
-    if (ref.dot) {
-        ref.layer.setStyle({ fillOpacity: on ? 0.95 : 0.25, opacity: on ? 1 : 0.25 });
-        return;
-    }
-    const el = ref.layer.getElement && ref.layer.getElement();
-    if (el && el.firstChild) el.firstChild.classList.toggle("off-level", !on);
+    const e = ref.layer.getElement && ref.layer.getElement();
+    if (e && e.firstChild) e.firstChild.classList.toggle("off-level", !on);
 }
 
-/* ---------- layers + item search ---------- */
+/* ---------- layers + loot search ---------- */
 
 function layerCount(k) {
     const g = S.groups[k];
@@ -770,11 +1224,12 @@ function layerCount(k) {
 }
 
 function renderLayers() {
+    if (OVERLAY) return;
     const box = $("#layerList");
     box.innerHTML = LAYERS.map(([k, label, color]) => {
         const on = S.prefs.layers[k];
         const n = layerCount(k);
-        if (!n && k !== "quests" && k !== "questItems") return "";
+        if (!n && k !== "quests" && k !== "questItems" && k !== "pins") return "";
         return `<label class="layer ${on ? "" : "off"}" data-k="${k}"><span class="sw" style="background:${color}"></span><span class="n">${label}</span><span class="c">${n}</span><input type="checkbox" ${on ? "checked" : ""}></label>`;
     }).join("");
     const style = $("#styleRow");
@@ -782,6 +1237,38 @@ function renderLayers() {
         style.style.display = "";
         style.innerHTML = `<button data-style="svg" class="${S.prefs.style !== "tile" ? "on" : ""}">Drawn</button><button data-style="tile" class="${S.prefs.style === "tile" ? "on" : ""}">Satellite</button>`;
     } else style.style.display = "none";
+    renderClearedCount();
+    renderBosses();
+    renderKeys();
+}
+
+function renderClearedCount() {
+    $("#clearedCount").textContent = Object.keys(S.st.cleared[S.mapId] || {}).length;
+}
+
+function renderKeys() {
+    const box = $("#keyList");
+    const locks = (S.data && S.data.locks) || [];
+    const need = new Set();
+    for (const t of (S.overview && S.overview.tasks) || []) {
+        if (taskState(t.id) !== "active") continue;
+        for (const k of t.keys || []) for (const id of k.keys || []) need.add(id);
+    }
+    const byKey = new Map();
+    for (const l of locks) byKey.set(l.key, (byKey.get(l.key) || 0) + 1);
+    const keys = [...byKey.keys()].sort((a, b) => need.has(b) - need.has(a) || (itemPrice(b) || 0) - (itemPrice(a) || 0));
+    box.innerHTML = keys.length
+        ? `<div class="dh">Keys · ${keys.length}</div>` +
+          keys.map((id) => `<div class="nrow ${need.has(id) ? "need" : ""}" data-item="${id}"><img src="${itemIcon(id)}" alt="" loading="lazy"><div class="nn"><span>${esc(itemName(id))}</span><small>${need.has(id) ? "Active quest · " : ""}${byKey.get(id)} lock${byKey.get(id) > 1 ? "s" : ""}</small></div><span class="money">${rub(itemPrice(id))}</span></div>`).join("")
+        : "";
+}
+
+function renderBosses() {
+    const box = $("#bossList");
+    const bosses = (S.data && S.data.bosses) || [];
+    box.innerHTML = bosses.length
+        ? `<div class="dh">Bosses</div>` + bosses.map((b) => `<div class="boss-row"><span>${esc(b.name)}</span><b>${Math.round((b.chance || 0) * 100)}%</b></div>`).join("")
+        : "";
 }
 
 function toggleLayer(k, on) {
@@ -795,6 +1282,7 @@ function toggleLayer(k, on) {
 }
 
 function runItemSearch() {
+    if (OVERLAY) return;
     const q = S.itemQuery.trim().toLowerCase();
     const box = $("#itemHits");
     if (S.groups.hits) S.groups.hits.clearLayers();
@@ -818,37 +1306,339 @@ function runItemSearch() {
     const pick = S.itemPick && byItem.has(S.itemPick) ? S.itemPick : null;
     box.innerHTML = hits
         .slice(0, 30)
-        .map(([id, spots]) => `<div class="hit" data-item="${id}" style="${pick === id ? "outline:1px solid var(--yellow)" : ""}"><img src="${itemIcon(id)}" alt=""><span>${esc(itemName(id))}</span><b>${spots.length}</b></div>`)
+        .map(([id, spots]) => `<div class="hit ${pick === id ? "on" : ""}" data-item="${id}"><img src="${itemIcon(id)}" alt=""><span>${esc(itemName(id))}</span><b>${spots.length}</b></div>`)
         .join("");
     const spots = new Set(pick ? byItem.get(pick) : hits.flatMap(([, s]) => s));
     for (const l of spots) addMarker(S.groups.hits, l.p, "hit", "dot", 14, () => lootPopup(l));
+}
+
+function fitHits() {
+    const pts = [];
+    S.groups.hits.eachLayer((l) => pts.push(l.getLatLng()));
+    if (pts.length && S.map) S.map.flyToBounds(L.latLngBounds(pts).pad(0.25), { maxZoom: S.def.maxZoom - 0.5, duration: 0.5 });
+}
+
+/* ---------- items tab ---------- */
+
+let lookupTimer = null;
+function onLookup() {
+    clearTimeout(lookupTimer);
+    const q = $("#itemLookup").value.trim();
+    if (q.length < 2) {
+        $("#lookupResults").innerHTML = "";
+        if (!q) {
+            S.item = null;
+            $("#itemDetail").innerHTML = "";
+            $("#neededBox").style.display = "";
+        }
+        return;
+    }
+    lookupTimer = setTimeout(async () => {
+        const r = await fetch(apiUrl("search", `&q=${encodeURIComponent(q)}`)).then((x) => x.json()).catch(() => []);
+        if ($("#itemLookup").value.trim() !== q) return;
+        $("#lookupResults").innerHTML = (r || []).length
+            ? r.map((i) => `<div class="hit" data-item="${i.id}"><img src="${itemIcon(i.id)}" alt="" loading="lazy"><span>${esc(i.name)}</span></div>`).join("")
+            : `<div class="empty">No items</div>`;
+    }, 180);
+}
+
+async function openItem(id) {
+    if (OVERLAY) return;
+    if (S.map) S.map.closePopup();
+    S.prefs.panel = true;
+    applyPrefsToUI();
+    showTab("items");
+    savePrefs();
+    $("#lookupResults").innerHTML = "";
+    $("#neededBox").style.display = "none";
+    $("#itemDetail").innerHTML = `<div class="empty">Loading…</div>`;
+    const it = await fetch(apiUrl("item", `&id=${encodeURIComponent(id)}`)).then((r) => r.json()).catch(() => null);
+    if (!it || it.error) {
+        $("#itemDetail").innerHTML = `<div class="empty">Can't load that item</div>`;
+        return;
+    }
+    S.item = it;
+    renderItem();
+}
+
+const MONEY = { "5449016a4bdc2d6f028b456f": "₽", "5696686a4bdc2da3298b456a": "$", "569668774bdc2da2298b4568": "€" };
+
+function haveStepper(id, need) {
+    if (MONEY[id]) return `<span class="money">${need >= 1000 ? Math.round(need / 1000) + "k" : need} ${MONEY[id]}</span>`;
+    const have = S.st.have[id] || 0;
+    return `<span class="step ${need && have >= need ? "ok" : ""}"><button data-have="${id}" data-d="-1">−</button><input data-havein="${id}" value="${have}" inputmode="numeric">${
+        need ? `<i>/${need}</i>` : ""
+    }<button data-have="${id}" data-d="1">+</button></span>`;
+}
+
+function renderItem() {
+    const it = S.item;
+    if (!it) return;
+    const st = (id) => taskState(id);
+    const qrows = it.quests
+        .map((q) => {
+            const t = S.taskById[q.task];
+            if (!t) return "";
+            const what = q.type === "key" ? "Key" : q.any ? "Any of a list" : `×${q.count || 1}${q.fir ? " FIR" : ""}`;
+            return `<div class="irow" data-quest="${t.id}"><span class="dotst ${st(t.id) || ""}"></span><span>${esc(t.name)}</span><small>${esc(what)}</small></div>`;
+        })
+        .join("");
+    const built = S.st.hideout;
+    const hrows = it.hideout
+        .map((h) => `<div class="irow"><span class="dotst ${(built[h.station] || 0) >= h.level ? "done" : ""}"></span><span>${esc(h.name)} ${h.level}</span><small>×${h.count}${h.fir ? " FIR" : ""}</small></div>`)
+        .join("");
+    const rrows = it.rewards.map((id) => S.taskById[id]).filter(Boolean).map((t) => `<div class="irow" data-quest="${t.id}"><span class="dotst ${st(t.id) || ""}"></span><span>${esc(t.name)}</span></div>`).join("");
+    const opens = it.opens.map((o, i) => `<div class="irow" data-open="${i}"><span>${esc(o.mapName)}</span><small>${esc(o.type || "door")}</small><button class="go">Show</button></div>`).join("");
+    const loose = it.loose.map((l) => `<div class="irow" data-loose="${l.map}"><span>${esc(l.mapName)}</span><small>${l.spots} spot${l.spots === 1 ? "" : "s"}</small><button class="go">Show</button></div>`).join("");
+    const need = it.quests.filter((q) => q.type !== "key" && !q.any && st(q.task) !== "done" && st(q.task) !== "failed").reduce((a, q) => a + (q.count || 1), 0) + it.hideout.filter((h) => (built[h.station] || 0) < h.level).reduce((a, h) => a + h.count, 0);
+    const sec = (title, rows) => (rows ? `<div class="dh">${title}</div>${rows}` : "");
+    $("#itemDetail").innerHTML = `<div class="itemhead"><img src="${itemIcon(it.id)}" alt=""><div><h3>${esc(it.name)}</h3><small>${esc(it.short)}${it.size ? ` · ${it.size[0]}×${it.size[1]}` : ""}</small></div></div>
+      <div class="prices">${it.avg ? `<div><small>Flea 24 h</small><b>${rub(it.avg)}</b></div>` : ""}${it.low ? `<div><small>Last low</small><b>${rub(it.low)}</b></div>` : ""}${it.base ? `<div><small>Base</small><b>${rub(it.base)}</b></div>` : ""}</div>
+      <div class="row"><span>You have</span>${haveStepper(it.id, need)}</div>
+      ${sec("Quests", qrows)}${sec("Hideout", hrows)}${sec("Reward from", rrows)}${sec("Opens", opens)}${sec("Loose spawns", loose)}
+      ${it.wiki ? `<div class="acts"><button data-wiki="${esc(it.wiki)}">Wiki</button></div>` : ""}`;
+}
+
+async function showLock(o) {
+    if (o.map !== S.mapId) await selectMap(o.map);
+    if (!S.map) return;
+    if (!S.prefs.layers.locks) toggleLayer("locks", true);
+    S.map.flyTo(Geo.pos(o.p), S.def.maxZoom - 0.5, { duration: 0.5 });
+    setTarget({ map: o.map, p: o.p, label: S.item ? S.item.name : "Lock" });
+}
+
+async function showLoose(mapId) {
+    if (mapId !== S.mapId) await selectMap(mapId);
+    const it = S.item;
+    if (!it) return;
+    S.itemQuery = it.short.length > 2 ? it.short : it.name;
+    $("#itemSearch").value = S.itemQuery;
+    S.itemPick = it.id;
+    runItemSearch();
+    fitHits();
+}
+
+function renderNeeded() {
+    if (OVERLAY || !S.overview) return;
+    const n = Logic.needed(S.overview, S.quests.states, S.st);
+    const row = (e) => {
+        const have = S.st.have[e.id] || 0;
+        return `<div class="nrow ${!MONEY[e.id] && have >= e.need ? "met" : ""}"><img src="${itemIcon(e.id)}" alt="" data-item="${e.id}" loading="lazy"><div class="nn" data-item="${e.id}"><span>${esc(itemName(e.id))}${e.any ? ` <span class="opt">or ${e.any - 1} more</span>` : ""}${e.fir ? ' <span class="fir">FIR</span>' : ""}</span><small>${esc(e.from.slice(0, 2).join(", "))}${e.from.length > 2 ? ` +${e.from.length - 2}` : ""}</small></div>${haveStepper(e.id, e.need)}</div>`;
+    };
+    const sec = (title, list) => (list.length ? `<div class="dh">${title} · ${list.length}</div>` + list.map(row).join("") : "");
+    const html = sec("Bring into raid", n.bring) + sec("Hand in", n.handIn) + sec("Hideout next", n.hideout);
+    $("#neededBox").innerHTML = html || `<div class="empty">Nothing needed for active quests</div>`;
+}
+
+/* ---------- hideout ---------- */
+
+function renderHideout() {
+    if (OVERLAY || !S.overview) return;
+    const built = S.st.hideout;
+    const stations = [...(S.overview.hideout || [])].sort((a, b) => a.name.localeCompare(b.name));
+    const max = (s) => Math.max(0, ...s.levels.map((l) => l.level));
+    const ready = (s) => {
+        const next = s.levels.find((l) => l.level === (built[s.id] || 0) + 1);
+        if (!next) return false;
+        return next.stations.every(([sid, lv]) => (built[sid] || 0) >= lv) && next.items.every(([id, n]) => MONEY[id] || (S.st.have[id] || 0) >= n);
+    };
+    const total = stations.reduce((a, s) => a + max(s), 0);
+    const have = stations.reduce((a, s) => a + Math.min(max(s), built[s.id] || 0), 0);
+    $("#hideoutList").innerHTML =
+        `<div class="prog big"><i style="width:${total ? (100 * have) / total : 0}%"></i></div><div class="dl">${have} of ${total} levels built</div>` +
+        stations
+            .map((s) => {
+                const lv = built[s.id] || 0;
+                const next = s.levels.find((l) => l.level === lv + 1);
+                let body = "";
+                if (next) {
+                    const reqs = [
+                        ...next.stations.map(([sid, l]) => `<span class="${(built[sid] || 0) >= l ? "ok" : "no"}">${esc((S.stationById[sid] || {}).name || "")} ${l}</span>`),
+                        ...next.traders.map(([tid, l]) => `<span>${esc((S.overview.traders[tid] || {}).name || "")} LL${l}</span>`),
+                        ...next.skills.map(([n, l]) => `<span>${esc(n)} ${l}</span>`),
+                        next.time ? `<span>${Math.round((next.time / 3600) * 10) / 10} h</span>` : "",
+                    ].filter(Boolean);
+                    body = `<div class="reqs">${reqs.join("")}</div><div class="hitems">${next.items
+                        .map(([id, n, fir]) => {
+                            const h = S.st.have[id] || 0;
+                            const label = MONEY[id] ? `${n >= 1000 ? Math.round(n / 1000) + "k" : n} ${MONEY[id]}` : `${h}/${n}${fir ? " FIR" : ""}`;
+                            return `<div class="${!MONEY[id] && h >= n ? "met" : ""}" data-item="${id}"><img src="${itemIcon(id)}" alt="" loading="lazy"><small>${label}</small></div>`;
+                        })
+                        .join("")}</div>`;
+                }
+                return `<div class="station ${ready(s) ? "ready" : ""}"><div class="top"><span class="name">${esc(s.name)}</span><span class="step"><button data-st="${s.id}" data-d="-1">−</button><b>${lv}/${max(s)}</b><button data-st="${s.id}" data-d="1">+</button></span></div>${
+                    next ? body : '<div class="dl">Max level</div>'
+                }</div>`;
+            })
+            .join("");
+}
+
+/* ---------- journal ---------- */
+
+function renderJournal() {
+    if (OVERLAY || !S.overview) return;
+    const tasks = S.overview.tasks;
+    const count = (f) => {
+        const all = tasks.filter(f);
+        return [all.filter((t) => taskState(t.id) === "done").length, all.length];
+    };
+    const bar = (label, [a, b]) => `<div class="pbar"><div><span>${label}</span><b>${a} / ${b}</b></div><div class="prog"><i style="width:${b ? (100 * a) / b : 0}%"></i></div></div>`;
+    const fac = (t) => Logic.factionOk(t, S.prefs);
+    const bars = [["Kappa", count((t) => t.kappa && fac(t))], ["Lightkeeper", count((t) => t.lightkeeper && fac(t))], ["All quests", count(fac)]];
+    let html = bars.filter(([, c]) => c[1]).map(([l, c]) => bar(l, c)).join("");
+    const j = S.journey;
+    if (!j || j.mode !== S.mode) {
+        $("#journal").innerHTML = html + `<div class="empty">Loading…</div>`;
+        send({ cmd: "journey", mode: S.mode });
+        return;
+    }
+    const word = { 10: "Started", 11: "Failed", 12: "Finished" };
+    const raids = [...j.raids].reverse().slice(0, 40);
+    html += `<div class="dh">Raids · ${j.raids.length}</div>`;
+    html += raids.length
+        ? raids
+              .map((r) => {
+                  const m = S.mapById[mapFromRecord(r)];
+                  const start = Logic.logTime(r.started || r.loaded);
+                  const end = Logic.logTime(r.ended);
+                  const len = Number.isFinite(end) && Number.isFinite(start) ? `${Math.round((end - start) / 60000)} min` : r.started ? "" : "loaded";
+                  const qs = (r.quests || []).map(([id, s]) => `<span class="q s${s}">${esc((S.taskById[id] || {}).name || "Quest")}</span>`).join("");
+                  return `<div class="raid"><div class="top"><b>${esc(m ? m.name : "Raid")}</b><small>${esc(fmtTime(r.started || r.loaded))}${len ? " · " + len : ""}</small></div>${qs ? `<div class="qs">${qs}</div>` : ""}</div>`;
+              })
+              .join("")
+        : `<div class="empty">No raids logged yet</div>`;
+    const qev = j.entries.filter((e) => e.k === "quest").reverse().slice(0, 150);
+    html += `<div class="dh">Quest log</div>`;
+    html += qev.length
+        ? qev.map((e) => `<div class="irow" data-quest="${esc(e.id)}"><span class="dotst ${e.status === 12 ? "done" : e.status === 11 ? "failed" : "active"}"></span><span>${esc((S.taskById[e.id] || {}).name || e.id)}</span><small>${word[e.status] || ""} · ${esc(fmtTime(e.at))}</small></div>`).join("")
+        : `<div class="empty">No quest messages yet</div>`;
+    $("#journal").innerHTML = html;
+}
+
+function fmtTime(s) {
+    const t = Logic.logTime(s);
+    if (!Number.isFinite(t)) return "";
+    const d = new Date(t);
+    const today = new Date().toDateString() === d.toDateString();
+    const hm = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return today ? hm : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${hm}`;
+}
+
+/* ---------- raid summary ---------- */
+
+function onRaidEnd(r) {
+    S.raid = { state: "menu" };
+    renderStatus();
+    S.journey = null;
+    if (OVERLAY || !S.prefs.summary || !S.overview) return;
+    const rec = r.record || {};
+    const mapId = mapFromRecord(rec) || S.gameMap;
+    const m = S.mapById[mapId];
+    const start = Logic.logTime(rec.started);
+    const end = Logic.logTime(rec.ended || r.ended);
+    const mins = Number.isFinite(start) && Number.isFinite(end) ? Math.round((end - start) / 60000) : null;
+    const by = { 12: [], 10: [], 11: [] };
+    for (const [id, s] of rec.quests || []) if (by[s] && S.taskById[id]) by[s].push(S.taskById[id]);
+    const list = (title, ts, cls) => (ts.length ? `<div class="dh">${title}</div>${ts.map((t) => `<div class="irow"><span class="dotst ${cls}"></span><span>${esc(t.name)}</span></div>`).join("")}` : "");
+    const finished = new Set(by[12].map((t) => t.id));
+    const open = S.overview.tasks.filter((t) => taskState(t.id) === "active" && !finished.has(t.id) && t.objectives.some((o) => (o.maps || []).includes(mapId) && !S.st.objs[o.id]));
+    const confirm = open.length
+        ? `<div class="dh">Anything else done?</div>` +
+          open
+              .map((t) => `<div class="quest active" data-id="${t.id}"><div class="top"><div class="name">${esc(t.name)}</div></div><div class="objs">${t.objectives.filter((o) => (o.maps || []).includes(mapId)).map((o) => objRow(t, o, true)).join("")}</div></div>`)
+              .join("")
+        : "";
+    $("#sheet").innerHTML = `<h3>Raid over</h3><div class="dl">${esc(m ? m.name : "")}${mins !== null ? ` · ${mins} min` : ""}</div>${list("Finished", by[12], "done")}${list("Started", by[10], "active")}${list("Failed", by[11], "failed")}${
+        !by[12].length && !by[10].length && !by[11].length ? '<div class="dl">No quest messages this raid</div>' : ""
+    }${confirm}<div class="acts"><button data-close="1">Close</button></div>`;
+    $("#modal").classList.remove("hidden");
+}
+
+/* ---------- overlay ---------- */
+
+function onOverlay(o) {
+    S.overlay = o || S.overlay;
+    if (OVERLAY) {
+        document.body.classList.toggle("unlocked", !S.overlay.locked);
+        return;
+    }
+    $("#overlayBtn").classList.toggle("on", !!S.overlay.shown);
+    $("#overlayToggle").textContent = S.overlay.shown ? "Hide" : "Show";
+}
+
+function renderOverlayList() {
+    if (!OVERLAY || !S.overview) return;
+    const f = fixHere();
+    const rows = [];
+    const seen = new Set();
+    for (const q of openMarks()) {
+        const k = q.task + q.obj;
+        const d = f ? Geo.dist(f.p, q.p) : null;
+        if (seen.has(k)) {
+            const r = rows.find((x) => x.k === k);
+            if (d !== null && d < r.d) r.d = d;
+            continue;
+        }
+        seen.add(k);
+        const t = S.taskById[q.task];
+        const o = t && t.objectives.find((x) => x.id === q.obj);
+        rows.push({ k, d, obj: q.obj, text: o ? o.text : "", name: t ? t.name : "" });
+    }
+    rows.sort((a, b) => (a.d ?? 0) - (b.d ?? 0));
+    const tgt = S.st.target && S.st.target.obj;
+    $("#ovList").innerHTML = rows
+        .slice(0, 5)
+        .map((r) => `<div class="${r.obj === tgt ? "on" : ""}"><span>${esc(r.text)}</span>${r.d !== null ? `<b>${Math.round(r.d)} m</b>` : ""}</div>`)
+        .join("");
+}
+
+function onHotkey(name) {
+    if (name === "next") {
+        if (!OVERLAY) cycleTarget();
+        return;
+    }
+    const mine = OVERLAY ? S.overlay.shown : !S.overlay.shown;
+    if (!mine || !S.map) return;
+    if (name === "zoomIn") S.map.zoomIn(0.5);
+    if (name === "zoomOut") S.map.zoomOut(0.5);
 }
 
 /* ---------- prefs + ui wiring ---------- */
 
 let prefsTimer = null;
 function savePrefs() {
+    if (OVERLAY) return;
     clearTimeout(prefsTimer);
     prefsTimer = setTimeout(() => send({ cmd: "ui", ui: S.prefs }), 400);
 }
 
 function applyPrefsToUI() {
+    if (OVERLAY) return;
     document.body.classList.toggle("no-panel", !S.prefs.panel);
     $("#panelBtn").classList.toggle("on", S.prefs.panel);
     $("#followBtn").classList.toggle("on", S.prefs.follow);
     $("#followPref").checked = S.prefs.follow;
     $("#autoMap").checked = S.prefs.autoMap;
     $("#hideDone").checked = S.prefs.hideDone;
+    $("#spoilers").checked = S.prefs.spoilers;
+    $("#summaryPref").checked = S.prefs.summary;
+    $("#level").value = S.prefs.level || "";
+    $("#faction").value = S.prefs.faction || "Any";
+    $("#lang").value = S.prefs.lang || "en";
     showTab(S.prefs.tab || "quests");
     const p = $("#paths");
     const row = (k, v) => `<dt>${k}</dt><dd class="${v ? "" : "bad"}">${esc(v || "Not found")}</dd>`;
     p.innerHTML = row("Screenshots", S.status.screenshots) + row("Game logs", S.status.logs) + `<dt>Version</dt><dd>${esc(S.status.version || "")}</dd>`;
+    $("#hotkeys").innerHTML = (S.status.hotkeys || []).map(([n, k]) => `<dt>${esc(HOTKEY_NAMES[n] || n)}</dt><dd>${esc(k)}</dd>`).join("");
 }
 
 function showTab(tab) {
     S.prefs.tab = tab;
     for (const b of $$(".tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
     for (const s of $$(".tab")) s.classList.toggle("on", s.id === `tab-${tab}`);
+    if (tab === "journal") renderJournal();
+    if (tab === "hideout") renderHideout();
+    if (tab === "items") renderNeeded();
 }
 
 let toastTimer = null;
@@ -860,10 +1650,67 @@ function toast(text) {
     toastTimer = setTimeout(() => t.classList.remove("show"), 2200);
 }
 
+function setPref(k, v, rerender = true) {
+    S.prefs[k] = v;
+    savePrefs();
+    if (rerender) {
+        renderQuests();
+        drawQuestMarks();
+    }
+}
+
+function stepHave(id, d, abs) {
+    const n = Math.max(0, Math.min(1e6, abs ?? (S.st.have[id] || 0) + d));
+    if (n) S.st.have[id] = n;
+    else delete S.st.have[id];
+    saveState();
+    renderNeeded();
+    renderHideout();
+    if (S.item && S.item.id === id) renderItem();
+}
+
+// Shared clicks inside the panel: quest links, item links, ticks, have steppers.
+function panelClick(e) {
+    const cnt = e.target.closest("[data-count]");
+    if (cnt) return countObjective(cnt.dataset.count, Number(cnt.dataset.max), 1);
+    const tick = e.target.closest("[data-tick]");
+    if (tick) return tickObjective(tick.dataset.tick);
+    const have = e.target.closest("[data-have]");
+    if (have) return stepHave(have.dataset.have, Number(have.dataset.d));
+    const wiki = e.target.closest("[data-wiki]");
+    if (wiki) return send({ cmd: "open", url: wiki.dataset.wiki });
+    const go = e.target.closest(".go[data-obj]");
+    if (go) {
+        const mk = nearestMark(go.dataset.task, go.dataset.obj);
+        const t = S.taskById[go.dataset.task];
+        if (mk) setTarget({ map: S.mapId, p: mk.q.p, label: t ? t.name : "", task: go.dataset.task, obj: go.dataset.obj });
+        return;
+    }
+    const q = e.target.closest("[data-quest]");
+    if (q) {
+        $("#modal").classList.add("hidden");
+        S.prefs.questFilter = "all";
+        showTab("quests");
+        $("#questSearch").value = "";
+        selectTask(q.dataset.quest, true);
+        return;
+    }
+    const it = e.target.closest("[data-item]");
+    if (it && !e.target.closest("#itemHits")) return openItem(it.dataset.item);
+}
+
 function wire() {
+    if (OVERLAY) {
+        document.body.classList.add("overlay");
+        $("#ovEdit").addEventListener("mousedown", () => send({ cmd: "drag" }));
+        return;
+    }
     $("#findBtn").innerHTML = GLYPH.find;
     $("#followBtn").innerHTML = GLYPH.follow;
     $("#panelBtn").innerHTML = GLYPH.panel;
+    $("#overlayBtn").innerHTML = GLYPH.overlay;
+    $(".tabs .gear").innerHTML = GLYPH.gear;
+    $("#lang").innerHTML = LANGS.map(([k, n]) => `<option value="${k}">${n}</option>`).join("");
     $("#mapPick").addEventListener("change", (e) => selectMap(e.target.value));
     $("#modeChip").addEventListener("click", () => setMode(S.mode === "pve" ? "regular" : "pve"));
     $("#findBtn").addEventListener("click", findMe);
@@ -879,15 +1726,28 @@ function wire() {
         savePrefs();
         setTimeout(() => S.map && S.map.invalidateSize(), 200);
     });
+    const toggleOverlay = () => send({ cmd: "overlay", shown: !S.overlay.shown });
+    $("#overlayBtn").addEventListener("click", toggleOverlay);
+    $("#overlayToggle").addEventListener("click", toggleOverlay);
+    $("#targetChip").addEventListener("click", (e) => {
+        if (e.target.closest("[data-clear]")) return setTarget(null);
+        const t = S.st.target;
+        if (!t) return;
+        if (t.map !== S.mapId) selectMap(t.map).then(() => setTarget(t));
+        else setTarget(t);
+    });
     for (const b of $$(".tabs button")) b.addEventListener("click", () => (showTab(b.dataset.tab), savePrefs()));
     $("#questFilter").addEventListener("click", (e) => {
         const b = e.target.closest("button");
-        if (!b) return;
-        S.prefs.questFilter = b.dataset.f;
-        savePrefs();
-        renderQuests();
-        drawQuestMarks();
+        if (b) setPref("questFilter", b.dataset.f);
     });
+    $("#questFlags").addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (!b) return;
+        S.prefs.flags[b.dataset.flag] = !S.prefs.flags[b.dataset.flag];
+        setPref("flags", S.prefs.flags);
+    });
+    $("#questSort").addEventListener("change", (e) => setPref("sort", e.target.value));
     $("#traderChips").addEventListener("click", (e) => {
         const b = e.target.closest("button");
         if (!b) return;
@@ -895,12 +1755,16 @@ function wire() {
         const i = S.prefs.traders.indexOf(id);
         if (i >= 0) S.prefs.traders.splice(i, 1);
         else S.prefs.traders.push(id);
-        savePrefs();
         renderTraders();
-        renderQuests();
-        drawQuestMarks();
+        setPref("traders", S.prefs.traders);
     });
     $("#questSearch").addEventListener("input", renderQuests);
+    $("#panel").addEventListener("contextmenu", (e) => {
+        const cnt = e.target.closest("[data-count]");
+        if (!cnt) return;
+        e.preventDefault();
+        countObjective(cnt.dataset.count, Number(cnt.dataset.max), -1);
+    });
     $("#questList").addEventListener("click", (e) => {
         const more = e.target.closest("[data-menu]");
         if (more) {
@@ -908,17 +1772,43 @@ function wire() {
             openMenu(more.dataset.menu, e.clientX, e.clientY);
             return;
         }
-        const go = e.target.closest(".go");
-        if (go) {
-            S.selTask = go.dataset.task;
-            drawQuestMarks();
-            renderQuests();
-            flyToMarks((q) => q.obj === go.dataset.obj && q.task === go.dataset.task);
-            return;
-        }
         const name = e.target.closest(".name");
-        if (name) selectTask(name.closest(".quest").dataset.id);
+        if (name) return selectTask(name.closest(".quest").dataset.id);
+        panelClick(e);
     });
+    for (const id of ["#itemDetail", "#neededBox", "#hideoutList", "#journal", "#sheet", "#lookupResults", "#keyList"]) {
+        $(id).addEventListener("click", (e) => {
+            const st = e.target.closest("[data-st]");
+            if (st) {
+                const s = S.stationById[st.dataset.st];
+                const max = Math.max(0, ...s.levels.map((l) => l.level));
+                S.st.hideout[s.id] = Math.max(0, Math.min(max, (S.st.hideout[s.id] || 0) + Number(st.dataset.d)));
+                saveState();
+                renderHideout();
+                renderNeeded();
+                return;
+            }
+            if (e.target.closest("[data-close]")) return $("#modal").classList.add("hidden");
+            const open = e.target.closest("[data-open]");
+            if (open && S.item) return showLock(S.item.opens[Number(open.dataset.open)]);
+            const loose = e.target.closest("[data-loose]");
+            if (loose) return showLoose(loose.dataset.loose);
+            if (id === "#sheet" && e.target.closest("[data-tick]")) {
+                tickObjective(e.target.closest("[data-tick]").dataset.tick);
+                const b = e.target.closest("[data-tick]");
+                b.classList.toggle("on");
+                b.innerHTML = b.classList.contains("on") ? GLYPH.check : "";
+                return;
+            }
+            panelClick(e);
+        });
+    }
+    $("#panel").addEventListener("change", (e) => {
+        const i = e.target.closest("[data-havein]");
+        if (i) stepHave(i.dataset.havein, 0, parseInt(i.value, 10) || 0);
+    });
+    $("#panel").addEventListener("focusin", (e) => e.target.matches("[data-havein]") && e.target.select());
+    $("#modal").addEventListener("click", (e) => e.target.id === "modal" && $("#modal").classList.add("hidden"));
     $("#layerList").addEventListener("change", (e) => {
         const row = e.target.closest(".layer");
         if (row) toggleLayer(row.dataset.k, e.target.checked);
@@ -931,6 +1821,11 @@ function wire() {
         buildMap();
         renderLayers();
     });
+    $("#resetCleared").addEventListener("click", () => {
+        delete S.st.cleared[S.mapId];
+        saveState();
+        restyleDots();
+    });
     $("#itemSearch").addEventListener("input", (e) => {
         S.itemQuery = e.target.value;
         S.itemPick = null;
@@ -941,10 +1836,9 @@ function wire() {
         if (!h) return;
         S.itemPick = S.itemPick === h.dataset.item ? null : h.dataset.item;
         runItemSearch();
-        const pts = [];
-        S.groups.hits.eachLayer((l) => pts.push(l.getLatLng()));
-        if (pts.length && S.map) S.map.flyToBounds(L.latLngBounds(pts).pad(0.25), { maxZoom: S.def.maxZoom - 0.5, duration: 0.5 });
+        fitHits();
     });
+    $("#itemLookup").addEventListener("input", onLookup);
     $("#floors").addEventListener("click", (e) => {
         const b = e.target.closest("button");
         if (!b) return;
@@ -957,15 +1851,22 @@ function wire() {
         applyPrefsToUI();
         savePrefs();
     });
-    $("#autoMap").addEventListener("change", (e) => {
-        S.prefs.autoMap = e.target.checked;
-        savePrefs();
+    $("#autoMap").addEventListener("change", (e) => setPref("autoMap", e.target.checked, false));
+    $("#hideDone").addEventListener("change", (e) => setPref("hideDone", e.target.checked));
+    $("#spoilers").addEventListener("change", (e) => setPref("spoilers", e.target.checked));
+    $("#summaryPref").addEventListener("change", (e) => setPref("summary", e.target.checked, false));
+    $("#level").addEventListener("change", (e) => {
+        const v = Math.max(0, Math.min(79, parseInt(e.target.value, 10) || 0));
+        setPref("level", v || null);
     });
-    $("#hideDone").addEventListener("change", (e) => {
-        S.prefs.hideDone = e.target.checked;
-        savePrefs();
-        renderQuests();
-        drawQuestMarks();
+    $("#faction").addEventListener("change", (e) => {
+        setPref("faction", e.target.value);
+        renderNeeded();
+    });
+    $("#lang").addEventListener("change", (e) => {
+        setPref("lang", e.target.value, false);
+        toast("Loading…");
+        loadOverview();
     });
     $("#refreshData").addEventListener("click", () => {
         toast("Updating…");
@@ -974,8 +1875,10 @@ function wire() {
     document.addEventListener("keydown", (e) => {
         if (e.target.matches("input, select")) return;
         if (e.key === "f" || e.key === "F") findMe();
+        if (e.key === "n" || e.key === "N") cycleTarget();
         if (e.key === "Escape") {
             closeMenu();
+            $("#modal").classList.add("hidden");
             if (S.selTask) selectTask(S.selTask);
         }
     });
@@ -992,4 +1895,4 @@ function findMe() {
 }
 
 wire();
-send({ cmd: "ready" });
+send({ cmd: "ready", lang: S.prefs.lang });

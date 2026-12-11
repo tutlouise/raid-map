@@ -1,6 +1,6 @@
 [package]
 name = "raid-map"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 description = "Live raid map for Escape from Tarkov: your position from screenshot names, quests, quest items, extracts, keys and loot"
 license = "MIT"

@@ -45,6 +45,7 @@ const OBJ_GLYPH = {
 };
 
 const LAYERS = [
+    ["route", "Raid plan", "var(--mauve)"],
     ["quests", "Quest zones", "var(--peach)"],
     ["questItems", "Quest items", "var(--yellow)"],
     ["pins", "Your pins", "var(--mauve)"],
@@ -74,14 +75,14 @@ const HOTKEY_NAMES = { overlay: "Overlay", lock: "Move overlay", zoomIn: "Zoom i
 
 const DEFAULT_PREFS = {
     layers: {
-        quests: true, questItems: true, pins: true, extPmc: true, extScav: false, extShared: true, transits: true, locks: true,
+        route: true, quests: true, questItems: true, pins: true, extPmc: true, extScav: false, extShared: true, transits: true, locks: true,
         switches: true, bosses: true, btr: true, hazards: true, weapons: false, loose: false, containers: false, spawns: false, labels: true,
     },
     questFilter: "active", traders: [], style: "svg", panel: true, follow: true, autoMap: true, hideDone: true, tab: "quests", lastMap: null,
     level: null, faction: "Auto", lang: "en", autoTarget: true, lootMin: 0, containerTypes: [], spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
 };
 
-const blankState = () => ({ objs: {}, prog: {}, cleared: {}, pins: {}, hideout: {}, have: {}, target: null });
+const blankState = () => ({ objs: {}, prog: {}, cleared: {}, pins: {}, hideout: {}, have: {}, tracked: {}, target: null });
 
 const S = {
     overview: null, mode: "regular", mapId: null, data: null, def: null, map: null,
@@ -198,6 +199,7 @@ function refreshQuestViews() {
     if (OVERLAY) renderOverlayList();
     else {
         renderNeeded();
+        buildMapPicker();
         if (S.prefs.tab === "journal") renderJournal();
         if (S.prefs.tab === "items" && S.item) renderItem();
     }
@@ -283,7 +285,10 @@ function buildMapPicker() {
     const sel = $("#mapPick");
     sel.innerHTML = S.overview.maps
         .filter((m) => m.key)
-        .map((m) => `<option value="${m.id}">${esc(m.name)}</option>`)
+        .map((m) => {
+            const n = S.overview.tasks.filter((t) => isOpen(t.id) && t.objectives.some((o) => !S.st.objs[o.id] && (o.maps || []).includes(m.id))).length;
+            return `<option value="${m.id}">${esc(m.name)}${n ? ` · ${n}` : ""}</option>`;
+        })
         .join("");
     if (S.mapId) sel.value = S.mapId;
 }
@@ -379,8 +384,12 @@ function onFix(f, isNew) {
     if (OVERLAY) renderOverlayList();
     else {
         if (S.selTask || S.prefs.tab === "quests") renderQuests();
-        if (S.prefs.tab === "layers") renderExtracts();
+        if (S.prefs.tab === "layers") {
+            renderExtracts();
+            renderPlan();
+        }
     }
+    if (isNew) drawRoute();
 }
 
 // Ticks visit objectives whose zone you are standing in.
@@ -402,7 +411,7 @@ function autoTarget() {
     if (!S.prefs.autoTarget || !S.data || !S.fix) return;
     if (S.raid.state !== "raid" || !S.gameMap || S.gameMap !== S.mapId) return;
     const t = S.st.target;
-    const stale = !t || t.map !== S.mapId || (t.obj && (S.st.objs[t.obj] || taskState(t.task) !== "active"));
+    const stale = !t || t.map !== S.mapId || (t.obj && (S.st.objs[t.obj] || !isOpen(t.task)));
     if (!stale) return;
     const next = Logic.nextTarget(openMarks(), S.fix.p, null);
     if (!next) {
@@ -627,7 +636,10 @@ const rub = (n) => (n == null ? "" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M ₽` :
 
 function itemTile(id, match) {
     const v = itemValue(id);
-    return `<div class="${match ? "match" : ""} ${v >= 100000 ? "v2" : v >= 30000 ? "v1" : ""}" data-item="${id}"><img loading="lazy" src="${itemIcon(id)}" alt="">${esc(itemShort(id))}${v ? `<small>${rub(v)}</small>` : ""}</div>`;
+    const need = S.need && S.need.get(id);
+    return `<div class="${match ? "match" : ""} ${v >= 100000 ? "v2" : v >= 30000 ? "v1" : ""} ${need ? "need" : ""}" data-item="${id}"><img loading="lazy" src="${itemIcon(id)}" alt="">${esc(itemShort(id))}${
+        need ? `<em>${need}</em>` : v ? `<small>${rub(v)}</small>` : ""
+    }</div>`;
 }
 
 function drawStatic() {
@@ -683,6 +695,23 @@ function drawStatic() {
     drawLoot();
 }
 
+// Quest states with the quests you track counted as active.
+function trackedStates() {
+    const s = { ...S.quests.states };
+    for (const id of Object.keys(S.st.tracked || {})) if (isTracked(id)) s[id] = "active";
+    return s;
+}
+
+// Items your active quests or next hideout levels still need: id -> "Quest" or "Hideout".
+function neededIds() {
+    const out = new Map();
+    if (!S.overview) return out;
+    const n = Logic.needed(S.overview, trackedStates(), S.st);
+    for (const e of n.hideout) if (!MONEY[e.id] && (S.st.have[e.id] || 0) < e.need) out.set(e.id, "Hideout");
+    for (const e of n.handIn) if (!MONEY[e.id] && (S.st.have[e.id] || 0) < e.need) out.set(e.id, "Quest");
+    return out;
+}
+
 const itemValue = (id) => (S.data && S.data.items[id] && S.data.items[id][2]) || 0;
 const bestValue = (l) => l.items.reduce((m, id) => Math.max(m, itemValue(id)), 0);
 
@@ -702,13 +731,17 @@ function drawLoot() {
         ref.loot = true;
     }
     const min = S.prefs.lootMin || 0;
+    const need = neededIds();
+    S.need = need;
     for (const l of d.loose) {
         const best = bestValue(l);
-        if (best < min) continue;
+        const wanted = l.items.some((id) => need.has(id));
+        if (min === -1 ? !wanted : best < min) continue;
         const tier = best >= 100000 ? 2 : best >= 30000 ? 1 : 0;
         const key = spotKey("l", l.p);
-        const ref = addDot(G.loose, l.p, ["#f5c2e7", "#fab387", "#f9e2af"][tier], [3.2, 4.6, 6][tier], () => clearButton(lootPopup(l), key), key)._dimRef;
-        ref.loot = true;
+        const dot = addDot(G.loose, l.p, ["#f5c2e7", "#fab387", "#f9e2af"][tier], [3.2, 4.6, 6][tier] + (wanted ? 1 : 0), () => clearButton(lootPopup(l), key), key);
+        if (wanted) dot.setStyle({ color: "#a6e3a1", weight: 2.2 });
+        dot._dimRef.loot = true;
     }
 }
 
@@ -726,7 +759,10 @@ function targetable(html, t) {
 
 function lootPopup(l, q = S.itemQuery) {
     const ql = q.toLowerCase();
-    const items = [...l.items].sort((a, b) => (matchItem(b, ql) ? 1 : 0) - (matchItem(a, ql) ? 1 : 0) || itemValue(b) - itemValue(a));
+    const need = S.need || new Map();
+    const items = [...l.items].sort(
+        (a, b) => (matchItem(b, ql) ? 1 : 0) - (matchItem(a, ql) ? 1 : 0) || (need.has(b) ? 1 : 0) - (need.has(a) ? 1 : 0) || itemValue(b) - itemValue(a),
+    );
     const best = bestValue(l);
     const div = el(`<div class="pop"><h4>Loose loot</h4><div class="sub">${l.items.length} possible item${l.items.length === 1 ? "" : "s"}${best ? ` · up to ${rub(best)}` : ""}</div><div class="items">${items
         .slice(0, 60)
@@ -905,7 +941,7 @@ function renderTarget() {
 // Open marks on the map you are on: objectives of active quests not yet ticked.
 function openMarks() {
     if (!S.data) return [];
-    return S.data.quests.filter((q) => taskState(q.task) === "active" && !S.st.objs[q.obj]);
+    return S.data.quests.filter((q) => isOpen(q.task) && !S.st.objs[q.obj]);
 }
 
 function cycleTarget() {
@@ -921,6 +957,34 @@ function cycleTarget() {
 /* ---------- quests ---------- */
 
 const taskState = (id) => S.quests.states[id] || null;
+const isTracked = (id) => !!(S.st.tracked && S.st.tracked[id]) && taskState(id) !== "done" && taskState(id) !== "failed";
+// quests whose objectives you are after: the active ones and the ones you track
+const isOpen = (id) => taskState(id) === "active" || isTracked(id);
+
+function toggleTrack(id) {
+    S.st.tracked = S.st.tracked || {};
+    if (S.st.tracked[id]) delete S.st.tracked[id];
+    else S.st.tracked[id] = Date.now();
+    saveState();
+    refreshQuestViews();
+    if (S.map) drawLoot();
+    buildMapPicker();
+    const t = S.taskById[id];
+    if (S.st.tracked[id] && t && !onMapTask(t)) showQuestMap(id);
+}
+
+// Opens the map a quest's objectives are on (the first with places marked) and shows them.
+async function showQuestMap(id) {
+    const t = S.taskById[id];
+    if (!t || OVERLAY) return;
+    if (!onMapTask(t)) {
+        const maps = [...new Set(t.objectives.filter((o) => o.placed).flatMap((o) => o.maps || []).concat(t.objectives.flatMap((o) => o.maps || [])))];
+        const go = maps.find((m) => S.overview.maps.some((x) => x.id === m && x.key));
+        if (!go) return;
+        await selectMap(go);
+    }
+    flyToMarks((q) => q.task === id);
+}
 
 // Your level and faction: what you set, else what your quests show.
 function profile() {
@@ -940,6 +1004,7 @@ function flagsOk(t) {
 function passFilter(t, f = S.prefs.questFilter) {
     const st = taskState(t.id);
     if (f === "active") return st === "active";
+    if (f === "tracked") return isTracked(t.id);
     if (f === "available") return Logic.available(t, S.quests.states, profile());
     if (S.prefs.hideDone && (st === "done" || st === "failed")) return false;
     if (!S.prefs.spoilers && !st && !Logic.unlocked(t, S.quests.states)) return false;
@@ -967,7 +1032,8 @@ function drawQuestMarks() {
     S.groups.quests.clearLayers();
     S.groups.questItems.clearLayers();
     S.dimmables = S.dimmables.filter((r) => !r.quest);
-    const visible = new Set(OVERLAY ? S.overview.tasks.filter((t) => taskState(t.id) === "active").map((t) => t.id) : visibleTasks().map((t) => t.id));
+    const visible = new Set(OVERLAY ? S.overview.tasks.filter((t) => isOpen(t.id)).map((t) => t.id) : visibleTasks().map((t) => t.id));
+    for (const id of Object.keys(S.st.tracked || {})) if (isTracked(id)) visible.add(id);
     if (S.selTask) visible.add(S.selTask);
     for (const q of S.data.quests) {
         if (!visible.has(q.task)) continue;
@@ -987,9 +1053,11 @@ function drawQuestMarks() {
             const e = m.getElement() && m.getElement().firstChild;
             if (!e) return;
             e.classList.toggle("hl", sel);
+            e.classList.toggle("tracked", isTracked(q.task));
             e.classList.toggle("faded", (!!S.selTask && !sel) || ticked);
         });
     }
+    drawRoute();
     if (!OVERLAY) renderLayers();
 }
 
@@ -1018,6 +1086,8 @@ function questPopup(t, o, q) {
         const a = ev.target.dataset.a;
         if (!a) return;
         if (a === "wiki") send({ cmd: "open", url: t.wiki });
+        else if (a === "track" || a === "untrack") toggleTrack(id);
+        else if (a === "map") showQuestMap(id);
         else if (a === "target") setTarget({ map: S.mapId, p: q.p, label: t.name, task: t.id, obj: o.id });
         else if (a === "tick") tickObjective(o.id);
         else setQuest(t.id, a);
@@ -1183,22 +1253,24 @@ function questCard(t, onMap) {
     const st = taskState(t.id);
     const tr = traderOf(t);
     const active = st === "active";
+    const tracked = isTracked(t.id);
     const pill = st ? `<span class="pill ${st}">${st === "active" ? "Active" : st === "done" ? "Done" : "Failed"}</span>` : Logic.unlocked(t, S.quests.states) ? `<span class="pill avail">Available</span>` : `<span class="pill locked">Locked</span>`;
     const tags = [tr.name, t.minLevel ? `Lv ${t.minLevel}` : "", t.kappa ? "Kappa" : "", t.lightkeeper ? "Lightkeeper" : "", t.faction && t.faction !== "Any" ? t.faction : ""].filter(Boolean).join(" · ");
     const sel = S.selTask === t.id;
     let body = "";
-    if (onMap || sel || active) {
+    if (onMap || sel || active || tracked) {
         const done = t.objectives.filter((o) => S.st.objs[o.id]).length;
         const prog = active && done ? `<div class="prog"><i style="width:${(100 * done) / t.objectives.length}%"></i></div>` : "";
-        body = prog + `<div class="objs">${t.objectives.map((o) => objRow(t, o, active)).join("")}</div>`;
+        body = prog + `<div class="objs">${t.objectives.map((o) => objRow(t, o, active || tracked)).join("")}</div>`;
         if (!onMap && !sel) body += `<div class="obj away"><span>${esc(mapsOf(t).join(", "))}</span></div>`;
     } else {
         const maps = mapsOf(t);
         if (maps.length) body = `<div class="obj away"><span>${esc(maps.join(", "))}</span></div>`;
     }
     if (sel) body += questDetail(t);
-    return `<div class="quest ${sel ? "sel" : ""} ${st || ""}" data-id="${t.id}">
-      <div class="top"><img src="${esc(tr.image || "")}" alt=""><div class="name">${esc(t.name)}<small class="${levelClass(t)}">${esc(tags)}</small></div>${pill}<button class="more" data-menu="${t.id}">⋯</button></div>${body}</div>`;
+    const star = st === "done" || st === "failed" ? "" : `<button class="star ${tracked ? "on" : ""}" data-track="${t.id}">${tracked ? "★" : "☆"}</button>`;
+    return `<div class="quest ${sel ? "sel" : ""} ${st || ""} ${tracked ? "tracked" : ""}" data-id="${t.id}">
+      <div class="top"><img src="${esc(tr.image || "")}" alt=""><div class="name">${esc(t.name)}<small class="${levelClass(t)}">${esc(tags)}</small></div>${pill}${star}<button class="more" data-menu="${t.id}">⋯</button></div>${body}</div>`;
 }
 
 // Like Questie's level colours: red above your level, yellow at it, grey far below.
@@ -1262,7 +1334,7 @@ function selectTask(id, keep) {
     drawQuestMarks();
     renderQuests();
     if (S.selTask) {
-        flyToMarks((q) => q.task === id);
+        showQuestMap(id);
         const card = $(`.quest[data-id="${id}"]`);
         if (card) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
@@ -1289,6 +1361,8 @@ function openMenu(id, x, y) {
         st !== "failed" && st && ["failed", "Mark failed"],
         st && ["todo", "Not started"],
         manual && ["reset", "Use game's state"],
+        st !== "done" && st !== "failed" && [isTracked(id) ? "untrack" : "track", isTracked(id) ? "Stop tracking" : "Track"],
+        ["map", "Show on map"],
         t.wiki && ["wiki", "Wiki"],
     ].filter(Boolean);
     m.innerHTML = opts.map(([a, l]) => `<button data-a="${a}">${l}</button>`).join("");
@@ -1442,6 +1516,7 @@ function renderLayers() {
     } else style.style.display = "none";
     renderClearedCount();
     renderMapInfo();
+    renderPlan();
     renderBosses();
     renderKeys();
     renderExtracts();
@@ -1477,7 +1552,7 @@ function renderExtracts() {
 
 function renderLootControls() {
     const v = S.prefs.lootMin || 0;
-    $("#lootValue").innerHTML = [[0, "All loot"], [30000, "30k+"], [100000, "100k+"]].map(([n, l]) => `<button data-min="${n}" class="${v === n ? "on" : ""}">${l}</button>`).join("");
+    $("#lootValue").innerHTML = [[0, "All loot"], [-1, "Needed"], [30000, "30k+"], [100000, "100k+"]].map(([n, l]) => `<button data-min="${n}" class="${v === n ? "on" : ""}">${l}</button>`).join("");
     const counts = new Map();
     for (const c of (S.data && S.data.containers) || []) counts.set(c.name, (counts.get(c.name) || 0) + 1);
     const picked = S.prefs.containerTypes || [];
@@ -1523,6 +1598,77 @@ function renderBosses() {
               )
               .join("")
         : "";
+}
+
+// The raid plan: this map's open objectives in walking order from where you are.
+function raidPlan() {
+    if (!S.data) return { stops: [], total: 0 };
+    const f = fixHere();
+    const required = openMarks().filter((q) => {
+        const t = S.taskById[q.task];
+        const o = t && t.objectives.find((x) => x.id === q.obj);
+        return o && !o.optional;
+    });
+    return Logic.route(required, f ? f.p : null);
+}
+
+function drawRoute() {
+    const g = S.groups && S.groups.route;
+    if (!g) return;
+    g.clearLayers();
+    const { stops } = raidPlan();
+    if (!stops.length) return;
+    const f = fixHere();
+    const pts = (f ? [f.p] : []).concat(stops.map((s) => s.p)).map((p) => Geo.pos(p));
+    if (pts.length > 1) L.polyline(pts, { color: "#cba6f7", weight: 2.5, opacity: 0.55, pane: "zones", interactive: false }).addTo(g);
+    stops.forEach((s, i) => {
+        const icon = L.divIcon({ className: "", html: `<div class="rnum">${i + 1}</div>`, iconSize: [18, 18], iconAnchor: [9, 26] });
+        L.marker(Geo.pos(s.p), { icon, pane: "target", interactive: false, keyboard: false }).addTo(g);
+    });
+}
+
+function renderPlan() {
+    const box = $("#raidPlan");
+    if (!box) return;
+    const { stops, total } = raidPlan();
+    if (!stops.length) return (box.innerHTML = "");
+    const tgt = S.st.target;
+    // what to take in for the quests on this route: items to plant or mark, and keys
+    const bring = new Set();
+    for (const s of stops) {
+        const t = S.taskById[s.task];
+        const o = t && t.objectives.find((x) => x.id === s.obj);
+        if (!o) continue;
+        if (o.type === "mark" && o.markerItem) bring.add(o.markerItem);
+        if (o.type === "plantItem" && o.items && o.items[0]) bring.add(o.items[0]);
+        for (const k of (o.cond && o.cond.keys) || []) bring.add(k);
+        for (const k of t.keys || []) if (k.map === S.mapId) for (const id of k.keys || []) bring.add(id);
+    }
+    const chips = [...bring].map((id) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${esc(itemShort(id) || itemName(id))}</button>`).join("");
+    box.innerHTML =
+        `<div class="dh">Raid plan · ${stops.length} · ${total >= 1000 ? (total / 1000).toFixed(1) + " km" : Math.round(total) + " m"}</div>` +
+        (chips ? `<div class="dl">Bring</div><div class="chips">${chips}</div>` : "") +
+        stops
+            .map((s, i) => {
+                const t = S.taskById[s.task] || {};
+                const o = (t.objectives || []).find((x) => x.id === s.obj) || {};
+                const on = tgt && tgt.obj === s.obj;
+                return `<div class="prow ${on ? "on" : ""}" data-stop="${i}"><span class="rnum">${i + 1}</span><div class="nn"><span>${esc(o.text || "")}</span><small>${esc(t.name || "")}</small></div>${
+                    s.leg !== null ? `<b>${Math.round(s.leg)} m</b>` : ""
+                }</div>`;
+            })
+            .join("");
+    box.onclick = (e) => {
+        const it = e.target.closest("[data-item]");
+        if (it) return openItem(it.dataset.item);
+        const r = e.target.closest("[data-stop]");
+        if (!r) return;
+        const s = raidPlan().stops[Number(r.dataset.stop)];
+        if (!s) return;
+        const t = S.taskById[s.task];
+        setTarget({ map: S.mapId, p: s.p, label: t ? t.name : "", task: s.task, obj: s.obj });
+        renderPlan();
+    };
 }
 
 function renderMapInfo() {
@@ -1697,6 +1843,10 @@ function renderNeeded() {
     const sec = (title, list) => (list.length ? `<div class="dh">${title} · ${list.length}</div>` + list.map(row).join("") : "");
     const html = sec("Bring into raid", n.bring) + sec("Hand in", n.handIn) + sec("Hideout next", n.hideout);
     $("#neededBox").innerHTML = html || `<div class="empty">Nothing needed for active quests</div>`;
+    // loot dots ring what you still need: redraw them when that changes
+    const key = [...neededIds().keys()].sort().join();
+    if (S.map && S.data && S.needKey !== undefined && key !== S.needKey) drawLoot();
+    S.needKey = key;
 }
 
 /* ---------- hideout ---------- */
@@ -2058,6 +2208,8 @@ function wire() {
             openMenu(more.dataset.menu, e.clientX, e.clientY);
             return;
         }
+        const tr = e.target.closest("[data-track]");
+        if (tr) return toggleTrack(tr.dataset.track);
         const name = e.target.closest(".name");
         if (name) return selectTask(name.closest(".quest").dataset.id);
         panelClick(e);

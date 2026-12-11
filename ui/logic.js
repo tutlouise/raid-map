@@ -96,6 +96,37 @@
         return order[(i + 1) % order.length];
     }
 
+    // The order to do a map's open objectives in: from where you stand, always the nearest next
+    // (each objective once, at whichever of its marks is closest then). Returns the stops with the
+    // leg to each and the total walk.
+    function route(marks, from) {
+        const left = new Map();
+        for (const m of marks) {
+            const k = `${m.task}|${m.obj}`;
+            if (!left.has(k)) left.set(k, []);
+            left.get(k).push(m);
+        }
+        const flat = (a, b) => Math.hypot(a[0] - b[0], a[2] - b[2]);
+        let at = from;
+        const stops = [];
+        let total = 0;
+        while (left.size) {
+            let best = null;
+            for (const [k, ms] of left) {
+                for (const m of ms) {
+                    const d = at ? flat(at, m.p) : 0;
+                    if (!best || d < best.d) best = { k, m, d };
+                }
+                if (!at) break;
+            }
+            left.delete(best.k);
+            stops.push(Object.assign({}, best.m, { leg: at ? best.d : null }));
+            total += best.d;
+            at = best.m.p;
+        }
+        return { stops, total };
+    }
+
     // Log times are the PC's local time: "2026-12-10 19:07:09.862".
     const logTime = (s) => (s ? new Date(s.replace(" ", "T")).getTime() : NaN);
 
@@ -144,7 +175,7 @@
         return Math.hypot(zone.p[0] - x, zone.p[2] - z) <= 6;
     }
 
-    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, nextTarget, logTime, raidClock, clock, leadsTo };
+    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, nextTarget, route, logTime, raidClock, clock, leadsTo };
     if (typeof module !== "undefined" && module.exports) module.exports = Logic;
     else root.Logic = Logic;
 })(typeof window !== "undefined" ? window : globalThis);

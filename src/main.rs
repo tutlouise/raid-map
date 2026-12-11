@@ -421,6 +421,23 @@ fn main() {
     }
     let window = wb.with_always_on_top(settings.on_top.unwrap_or(false)).with_visible(!background).build(&event_loop).expect("window");
     if settings.maximized.unwrap_or(settings.window.is_none()) {
+        // maximize on the monitor it belongs to: move inside it first, else Windows may pick the main one
+        let home = settings
+            .window
+            .and_then(|[x, y, w, h]| {
+                let (cx, cy) = (x + w / 2, y + h / 2);
+                monitors.iter().find(|m| {
+                    let (p, s) = (m.position(), m.size());
+                    cx >= p.x && cy >= p.y && cx < p.x + s.width as i32 && cy < p.y + s.height as i32
+                })
+            })
+            .or_else(|| monitors.iter().find(|m| Some(m.name()) != primary.as_ref().map(|p| p.name())))
+            .or(primary.as_ref());
+        if let Some(m) = home {
+            let (p, s) = (m.position(), m.size());
+            window.set_outer_position(PhysicalPosition::new(p.x + 40, p.y + 40));
+            window.set_inner_size(PhysicalSize::new(s.width.saturating_sub(80).max(420), s.height.saturating_sub(140).max(360)));
+        }
         window.set_maximized(true);
     }
     let mut hidden = background;

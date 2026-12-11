@@ -82,3 +82,12 @@ test("bearing: north is +z, east is +x; relative turns with the player", () => {
     assert.equal(Geo.relative(90, 90), 0);
     assert.equal(Geo.relative(0, 90), 270);
 });
+
+test("route walks to the nearest open objective each time, each objective once", () => {
+    const m = (task, obj, x) => ({ task, obj, p: [x, 0, 0] });
+    const r = Logic.route([m("a", "1", 50), m("a", "2", 10), m("b", "1", 30), m("b", "1", -5)], [0, 0, 0]);
+    assert.deepEqual(r.stops.map((s) => s.obj + s.task + s.p[0]), ["1b-5", "2a10", "1a50"]);
+    assert.equal(r.stops[0].leg, 5);
+    assert.equal(r.total, 5 + 15 + 40);
+    assert.equal(Logic.route([], null).stops.length, 0);
+});

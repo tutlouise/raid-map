@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.0 (2026-12-10)
+
+Track quests, plan the raid.
+
+- Track any quest with the star (started or not): its objectives stay on the map with a yellow
+  glow, a Tracked list sits beside Active, and tracking a quest on another map opens that map.
+- Clicking a quest's name opens the map it is on and shows its places.
+- The map picker shows how many open quests each map has.
+- Raid plan on the Map tab: this map's open objectives in walking order from where you are,
+  numbered on the map with the path, each leg's distance, and what to bring (keys, markers,
+  items to plant). Click a stop to target it.
+- Loot you still need for quests or the hideout: its spots ringed green, a Needed loot filter,
+  and needed items first in loot popups.
+- The window maximizes on its own monitor (it could land on the main one).
+
 ## 0.5.0 (2026-12-10)
 
 Every quest and map in full.

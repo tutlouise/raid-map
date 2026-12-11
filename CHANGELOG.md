@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.7.0 (2026-12-10)
+
+Valuables, the game's companions, easy install.
+
+- Valuables map: the richest loose-loot spots with the item's picture and price, and a list
+  ranked by how many valuable things each spot can hold; click one to target it.
+- Open with the game (Settings): apps you pick from the ones open now start when the game does;
+  Steam apps start through Steam.
+- While the game runs (Settings): the main monitor's resolution, Windows scale and AMD Radeon
+  Super Resolution, put back when the game closes (or at the next start after a crash).
+- Installs itself: run the downloaded exe and it puts itself in your programs with Start menu
+  and desktop shortcuts. Running a newer download updates it. Settings › Uninstall removes it.
+- Never takes focus at start either: it opens without focus while the game is in front.
+
 ## 0.6.0 (2026-12-10)
 
 Track quests, plan the raid.

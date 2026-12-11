@@ -230,6 +230,18 @@ button.wide:hover { background: var(--s1); }
 .hidden-layer { display: none; }
 .leaflet-control-attribution { display: none; }
 
+/* ---- 0.7 ---- */
+.val { position: absolute; transform: translate(-50%, -50%); display: flex; flex-direction: column; align-items: center; pointer-events: auto; cursor: pointer; }
+.val img { width: 30px; height: 30px; object-fit: contain; background: rgba(17, 17, 27, 0.85); border: 1.5px solid var(--peach); border-radius: 7px; padding: 2px; }
+.val b { margin-top: 1px; font: 700 10px/1 system-ui; color: var(--crust); background: var(--peach); border-radius: 4px; padding: 1px 3px; }
+.val.top img { border-color: var(--yellow); box-shadow: 0 0 8px var(--yellow); }
+.val.top b { background: var(--yellow); }
+.xrow .vi { width: 26px; height: 26px; object-fit: contain; flex: none; }
+#withGame { display: flex; flex-direction: column; gap: 4px; }
+#withGame .wg { display: flex; align-items: center; justify-content: space-between; padding: 4px 8px; background: var(--base); border: 1px solid var(--s0); border-radius: 8px; }
+#withGame .x { background: none; border: 0; color: var(--ov1); font-size: 16px; }
+#uninstall { color: var(--red); }
+
 /* ---- 0.6 plan ---- */
 .star { background: none; border: 0; color: var(--ov1); font-size: 17px; padding: 0 2px; line-height: 1; }
 .star.on { color: var(--yellow); }
@@ -482,3 +494,4 @@ body.overlay .lbl { opacity: 0.8; }
 #keyList .nrow { cursor: pointer; }
 #keyList .nrow.need .nn span { color: var(--peach); }
 .tab > * { flex-shrink: 0; }
+.hint { color: var(--ov1); font-size: 11px; padding: 2px 4px; display: block; }

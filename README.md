@@ -32,14 +32,29 @@ A live map for Escape from Tarkov on your second screen.
 - **Automatic:** starts with Windows and opens with the game, positions the game logs move you
   without a screenshot, visit objectives tick when you reach them, the target follows the
   nearest objective, your faction comes from your quests.
+- **Track quests:** star any quest, started or not, and its places stay on the map. A raid plan
+  orders the map's open objectives into a walking route with what to bring.
+- **Valuables:** the richest loose-loot spots on the map with the item and its price; loot your
+  quests or hideout still need is ringed green.
+- **With the game:** open apps you pick (Steam apps through Steam) when the game starts, and set
+  the main monitor's resolution, Windows scale and AMD Radeon Super Resolution while it runs,
+  put back when it closes.
 - Every language tarkov.dev has.
 
 Map pictures, positions and names come from [tarkov.dev](https://tarkov.dev)'s public data,
 cached on disk so the map also works offline.
 
+## Install
+
+1. Download `raid-map.exe` from [Releases](../../releases/latest).
+2. Run it. Windows may say "Windows protected your PC" (the exe isn't signed): click
+   **More info**, then **Run anyway**.
+3. It installs itself (Start menu and desktop shortcuts, starts with Windows, hidden until the game
+   opens). To update, run a newer download. To remove it: Settings › Uninstall.
+
 ## Use
 
-1. Start `raid-map.exe`. It keeps to your second monitor and never shows on the main one.
+1. Open Raid Map. With two monitors it keeps to the second and never shows on the main one.
 2. Play. Press Print Screen (or whatever Settings › Controls › Make screenshot is bound to) when
    you want to see where you are.
 3. Set your built hideout levels in Hideout once (the game logs nothing about them).

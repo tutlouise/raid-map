@@ -46,6 +46,7 @@ const OBJ_GLYPH = {
 
 const LAYERS = [
     ["route", "Raid plan", "var(--mauve)"],
+    ["valuables", "Valuables", "var(--yellow)"],
     ["quests", "Quest zones", "var(--peach)"],
     ["questItems", "Quest items", "var(--yellow)"],
     ["pins", "Your pins", "var(--mauve)"],
@@ -75,7 +76,7 @@ const HOTKEY_NAMES = { overlay: "Overlay", lock: "Move overlay", zoomIn: "Zoom i
 
 const DEFAULT_PREFS = {
     layers: {
-        route: true, quests: true, questItems: true, pins: true, extPmc: true, extScav: false, extShared: true, transits: true, locks: true,
+        route: true, valuables: true, quests: true, questItems: true, pins: true, extPmc: true, extScav: false, extShared: true, transits: true, locks: true,
         switches: true, bosses: true, btr: true, hazards: true, weapons: false, loose: false, containers: false, spawns: false, labels: true,
     },
     questFilter: "active", traders: [], style: "svg", panel: true, follow: true, autoMap: true, hideDone: true, tab: "quests", lastMap: null,
@@ -112,6 +113,9 @@ window.RM = {
             case "hotkey": return onHotkey(d);
             case "journey": S.journey = d; return renderJournal();
             case "ui": return onUiPush(d);
+            case "toast": return toast(d);
+            case "apps": return renderWithGame(d);
+            case "display": return renderDisplayNow(d);
         }
     },
 };
@@ -141,6 +145,12 @@ function onInit(d) {
         $("#onTop").checked = !!d.onTop;
         $("#overlayAuto").checked = d.overlayAuto === true;
         $("#autostart").checked = d.autostart !== false;
+        S.withGame = d.withGame || [];
+        renderWithGame();
+        const g = d.gameDisplay || {};
+        $("#gdRes").value = g.width && g.height ? `${g.width}x${g.height}` : "";
+        $("#gdScale").value = g.scale ? String(g.scale) : "";
+        $("#gdRsr").value = g.rsr === true ? "on" : g.rsr === false ? "off" : "";
     }
     applyPrefsToUI();
     onOverlay(S.overlay);
@@ -387,6 +397,7 @@ function onFix(f, isNew) {
         if (S.prefs.tab === "layers") {
             renderExtracts();
             renderPlan();
+            renderValuables();
         }
     }
     if (isNew) drawRoute();
@@ -730,6 +741,7 @@ function drawLoot() {
         const ref = addDot(G.containers, c.p, "#9399b2", 3.2, () => clearButton(el(`<div class="pop"><h4>${esc(c.name)}</h4></div>`), key), key)._dimRef;
         ref.loot = true;
     }
+    drawValuables();
     const min = S.prefs.lootMin || 0;
     const need = neededIds();
     S.need = need;
@@ -743,6 +755,61 @@ function drawLoot() {
         if (wanted) dot.setStyle({ color: "#a6e3a1", weight: 2.2 });
         dot._dimRef.loot = true;
     }
+}
+
+// The valuables map: the richest loose-loot spots, each with its best item's picture and price.
+const VALUABLE_MIN = 50000;
+function valuables() {
+    if (!S.data) return [];
+    return S.data.loose
+        .map((l) => {
+            const best = l.items.reduce((b, id) => (itemValue(id) > itemValue(b || "") ? id : b), null);
+            // a spot that can hold many valuable things pays off more often than one rare spawn
+            const rich = l.items.filter((id) => itemValue(id) >= VALUABLE_MIN);
+            const score = rich.reduce((s, id) => s + Math.min(itemValue(id), 1e6), 0);
+            return { l, best, v: best ? itemValue(best) : 0, rich: rich.length, score };
+        })
+        .filter((x) => x.v >= VALUABLE_MIN)
+        .sort((a, b) => b.score - a.score);
+}
+
+function drawValuables() {
+    const g = S.groups.valuables;
+    if (!g) return;
+    g.clearLayers();
+    S.dimmables = S.dimmables.filter((r) => !r.valuable);
+    for (const { l, best, v, rich } of valuables().slice(0, 40)) {
+        const key = spotKey("l", l.p);
+        if (isCleared(key)) continue;
+        const icon = L.divIcon({
+            className: "",
+            html: `<div class="val ${rich >= 5 ? "top" : ""}"><img src="${itemIcon(best)}" alt=""><b>${rub(v).replace(" ₽", "")}</b></div>`,
+            iconSize: [0, 0],
+        });
+        const m = L.marker(Geo.pos(l.p), { icon, keyboard: false, riseOnHover: true, pane: "loot" });
+        if (!OVERLAY) m.bindPopup(() => clearButton(lootPopup(l), key), { maxWidth: 320 });
+        const ref = { layer: m, x: l.p[0], y: l.p[1], z: l.p[2], valuable: true };
+        m._dimRef = ref;
+        S.dimmables.push(ref);
+        m.on("add", () => dimOne(ref));
+        m.addTo(g);
+    }
+}
+
+function renderValuables() {
+    const box = $("#valuableList");
+    if (!box) return;
+    if (!S.prefs.layers.valuables) return (box.innerHTML = "");
+    const f = fixHere();
+    const list = valuables().filter((x) => !isCleared(spotKey("l", x.l.p))).slice(0, 12);
+    box.innerHTML = list.length
+        ? `<div class="dh">Valuables · ${list.length}</div>` +
+          list
+              .map(({ l, best, v, rich }, i) => `<div class="xrow" data-val="${S.data.loose.indexOf(l)}"><img class="vi" src="${itemIcon(best)}" alt=""><div class="nn"><span>${esc(itemName(best))}</span><small>Up to ${rub(v)} · ${rich} valuable${
+                  rich === 1 ? "" : "s"
+              }</small></div>${f ? `<b>${Math.round(Geo.dist(f.p, l.p))} m</b>` : `<b>#${i + 1}</b>`}</div>`)
+              .join("")
+        : "";
 }
 
 // A popup with a "Target" button for any place.
@@ -1517,6 +1584,7 @@ function renderLayers() {
     renderClearedCount();
     renderMapInfo();
     renderPlan();
+    renderValuables();
     renderBosses();
     renderKeys();
     renderExtracts();
@@ -2042,6 +2110,33 @@ function onHotkey(name) {
 /* ---------- prefs + ui wiring ---------- */
 
 let prefsTimer = null;
+function renderDisplayNow(d) {
+    const parts = [d.width && `${d.width}×${d.height}${d.hz ? ` ${d.hz} Hz` : ""}`, d.scale && `${d.scale}%`, d.rsr === true ? "Super Resolution on" : d.rsr === false ? "Super Resolution off" : ""];
+    $("#gdNow").textContent = "Now: " + parts.filter(Boolean).join(" · ");
+}
+
+function saveGameDisplay() {
+    const [w, h] = ($("#gdRes").value || "x").split("x").map(Number);
+    const rsr = $("#gdRsr").value;
+    const profile = { width: w || null, height: h || null, scale: Number($("#gdScale").value) || null, rsr: rsr === "on" ? true : rsr === "off" ? false : null };
+    send({ cmd: "gameDisplay", profile });
+}
+
+// Settings › Open with the game: the apps listed, and the open apps to add from.
+function renderWithGame(open) {
+    const box = $("#withGame");
+    if (!box) return;
+    if (open) S.openApps = open;
+    const name = (p) => p.split("\\").pop().replace(/\.exe$/i, "");
+    const rows = (S.withGame || []).map((p, i) => `<div class="wg"><span>${esc(name(p))}</span><button class="x" data-wg-rm="${i}">×</button></div>`).join("");
+    const choices = (S.openApps || []).filter(([p]) => !(S.withGame || []).some((x) => x.toLowerCase() === p.toLowerCase()));
+    box.innerHTML =
+        rows +
+        (S.openApps
+            ? `<div class="chips">${choices.map(([p, n]) => `<button data-wg-add="${esc(p)}">+ ${esc(n)}</button>`).join("") || '<span class="empty">No other apps open</span>'}</div>`
+            : `<button class="mini" data-wg-list="1">Add an open app</button>`);
+}
+
 function savePrefs() {
     if (OVERLAY) return;
     clearTimeout(prefsTimer);
@@ -2069,6 +2164,7 @@ function applyPrefsToUI() {
 }
 
 function showTab(tab) {
+    if (tab === "settings") send({ cmd: "display" });
     S.prefs.tab = tab;
     for (const b of $$(".tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
     for (const s of $$(".tab")) s.classList.toggle("on", s.id === `tab-${tab}`);
@@ -2214,6 +2310,13 @@ function wire() {
         if (name) return selectTask(name.closest(".quest").dataset.id);
         panelClick(e);
     });
+    $("#valuableList").addEventListener("click", (e) => {
+        const r = e.target.closest("[data-val]");
+        if (!r) return;
+        const l = S.data.loose[Number(r.dataset.val)];
+        const best = valuables().find((x) => x.l === l);
+        setTarget({ map: S.mapId, p: l.p, label: best ? itemName(best.best) : "Loot" });
+    });
     $("#extractList").addEventListener("click", (e) => {
         const r = e.target.closest("[data-x]");
         if (!r) return;
@@ -2342,7 +2445,27 @@ function wire() {
     });
     $("#overlayAuto").addEventListener("change", (e) => send({ cmd: "overlayAuto", on: e.target.checked }));
     $("#autostart").addEventListener("change", (e) => send({ cmd: "autostart", on: e.target.checked }));
+    for (const id of ["#gdRes", "#gdScale", "#gdRsr"]) $(id).addEventListener("change", saveGameDisplay);
+    $("#withGame").addEventListener("click", (e) => {
+        const b = e.target.closest("button");
+        if (!b) return;
+        if (b.dataset.wgList) return send({ cmd: "apps" });
+        if (b.dataset.wgAdd) S.withGame = [...(S.withGame || []), b.dataset.wgAdd];
+        if (b.dataset.wgRm) S.withGame = S.withGame.filter((_, i) => i !== Number(b.dataset.wgRm));
+        send({ cmd: "withGame", apps: S.withGame });
+        renderWithGame();
+    });
     $("#quit").addEventListener("click", () => send({ cmd: "quit" }));
+    $("#uninstall").addEventListener("click", (e) => {
+        const b = e.currentTarget;
+        if (b.dataset.sure) return send({ cmd: "uninstall" });
+        b.dataset.sure = "1";
+        b.textContent = "Uninstall: click again";
+        setTimeout(() => {
+            delete b.dataset.sure;
+            b.textContent = "Uninstall";
+        }, 4000);
+    });
     $("#lang").addEventListener("change", (e) => {
         setPref("lang", e.target.value, false);
         toast("Loading…");

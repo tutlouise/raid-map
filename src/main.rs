@@ -4,10 +4,12 @@
 //! game's own log files. Nothing reads or touches the game itself.
 
 mod data;
+mod gamedisplay;
 mod journey;
 mod logs;
 mod progress;
 mod screens;
+mod withgame;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -46,6 +48,10 @@ struct Settings {
     overlay_auto: Option<bool>,
     /// Start with Windows, hidden until the game starts.
     autostart: Option<bool>,
+    /// Apps to open when the game starts (exe paths).
+    with_game: Option<Vec<String>>,
+    /// The main monitor while the game runs (resolution, scale, AMD Super Resolution).
+    game_display: Option<gamedisplay::Profile>,
 }
 
 fn config_dir() -> PathBuf {
@@ -79,6 +85,12 @@ enum UserEvent {
     Fix(screens::Fix),
     /// Another start of the app asked this one to show itself.
     Show,
+    /// A newer copy being installed asked this one to make way.
+    Quit,
+    /// The game started and these apps were opened with it.
+    WithGame(Vec<String>),
+    /// The main monitor's settings now, for the settings page.
+    Display(Value),
     Logs(logs::Batch),
     Ipc(Who, String),
     Hotkey(u32),
@@ -363,15 +375,126 @@ fn single_instance(proxy: EventLoopProxy<UserEvent>) -> bool {
         unsafe { SetEvent(handle) };
         return false;
     }
-    let h = handle as usize;
+    let quit_name: Vec<u16> = if dev { "Local\\RaidMap.Quit.dev\0" } else { "Local\\RaidMap.Quit\0" }.encode_utf16().collect();
+    // SAFETY: as above.
+    let quit = unsafe { CreateEventW(std::ptr::null(), 0, 0, quit_name.as_ptr()) };
+    let (h, q) = (handle as usize, quit as usize);
     std::thread::spawn(move || loop {
-        // SAFETY: the handle stays open for the life of the process.
-        unsafe { WaitForSingleObject(h as _, INFINITE) };
-        if proxy.send_event(UserEvent::Show).is_err() {
+        use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+        let handles = [h as windows_sys::Win32::Foundation::HANDLE, q as windows_sys::Win32::Foundation::HANDLE];
+        // SAFETY: both handles stay open for the life of the process.
+        let r = if q == 0 { unsafe { WaitForSingleObject(h as _, INFINITE) } } else { unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) } };
+        let ev = if r == 1 { UserEvent::Quit } else { UserEvent::Show };
+        if proxy.send_event(ev).is_err() {
             break;
         }
     });
     true
+}
+
+/// Where a downloaded copy installs itself: %LOCALAPPDATA%\Programs\Raid Map.
+fn install_dir() -> Option<PathBuf> {
+    Some(dirs::data_local_dir()?.join("Programs").join("Raid Map"))
+}
+
+fn shortcut_paths() -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(d) = dirs::data_dir() {
+        v.push(d.join("Microsoft").join("Windows").join("Start Menu").join("Programs").join("Raid Map.lnk"));
+    }
+    if let Some(d) = dirs::desktop_dir() {
+        v.push(d.join("Raid Map.lnk"));
+    }
+    v
+}
+
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
+}
+
+/// Whether a named event exists (a copy is running).
+fn event_exists(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenEventW, EVENT_MODIFY_STATE};
+    let w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: a NUL-terminated UTF-16 name; the handle is closed at once.
+    let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, w.as_ptr()) };
+    if h.is_null() {
+        return false;
+    }
+    unsafe { CloseHandle(h) };
+    true
+}
+
+/// A copy started from anywhere but the install folder (a download) installs itself: it asks a
+/// running copy to make way, puts itself in the install folder with Start menu and desktop
+/// shortcuts, and starts from there. Running a newer download is how you update. Returns true
+/// when this process should end.
+fn self_install() -> bool {
+    use windows_sys::Win32::System::Threading::{OpenEventW, SetEvent, EVENT_MODIFY_STATE};
+    if is_dev() || std::env::args().any(|a| a == "--no-install") {
+        return false;
+    }
+    let (Ok(exe), Some(dir)) = (std::env::current_exe(), install_dir()) else { return false };
+    if exe.parent().is_some_and(|p| same_dir(p, &dir)) {
+        return false;
+    }
+    if event_exists("Local\\RaidMap.Show") {
+        let w: Vec<u16> = "Local\\RaidMap.Quit\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated UTF-16 name.
+        let h = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, w.as_ptr()) };
+        if !h.is_null() {
+            unsafe { SetEvent(h) };
+        }
+        for _ in 0..50 {
+            if !event_exists("Local\\RaidMap.Show") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    let target = dir.join("raid-map.exe");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return false;
+    }
+    let mut copied = false;
+    for _ in 0..20 {
+        if std::fs::copy(&exe, &target).is_ok() {
+            copied = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    if !copied {
+        return false; // run from where it is
+    }
+    for lnk in shortcut_paths() {
+        if let Ok(l) = mslnk::ShellLink::new(&target) {
+            let _ = l.create_lnk(&lnk);
+        }
+    }
+    std::process::Command::new(&target).spawn().is_ok()
+}
+
+/// Removes the installed copy: the Run value, the shortcuts, its settings and data, then (after
+/// this process ends) its folder.
+fn uninstall() {
+    set_autostart(false);
+    for lnk in shortcut_paths() {
+        let _ = std::fs::remove_file(lnk);
+    }
+    let _ = std::fs::remove_dir_all(config_dir());
+    let _ = std::fs::remove_dir_all(cache_dir());
+    if let (Some(dir), Ok(exe)) = (install_dir(), std::env::current_exe()) {
+        if exe.parent().is_some_and(|p| same_dir(p, &dir)) {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("cmd")
+                .args(["/c", "timeout /t 2 /nobreak >nul & rmdir /s /q"])
+                .arg(&dir)
+                .creation_flags(0x0800_0000)
+                .spawn();
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -379,6 +502,9 @@ fn now_ms() -> u64 {
 }
 
 fn main() {
+    if self_install() {
+        return;
+    }
     let mut settings = Settings::load();
     let background = std::env::args().any(|a| a == "--background");
     let store = Arc::new(data::Store::new(cache_dir()));
@@ -419,7 +545,7 @@ fn main() {
                 .with_inner_size(PhysicalSize::new(size.width.saturating_sub(80), size.height.saturating_sub(140)));
         }
     }
-    let window = wb.with_always_on_top(settings.on_top.unwrap_or(false)).with_visible(!background).build(&event_loop).expect("window");
+    let window = wb.with_always_on_top(settings.on_top.unwrap_or(false)).with_visible(false).build(&event_loop).expect("window");
     if settings.maximized.unwrap_or(settings.window.is_none()) {
         // maximize on the monitor it belongs to: move inside it first, else Windows may pick the main one
         let home = settings
@@ -439,6 +565,9 @@ fn main() {
             window.set_inner_size(PhysicalSize::new(s.width.saturating_sub(80).max(420), s.height.saturating_sub(140).max(360)));
         }
         window.set_maximized(true);
+    }
+    if !background {
+        show(&window, true);
     }
     let mut hidden = background;
     let mut overlay_auto_shown = false;
@@ -485,6 +614,38 @@ fn main() {
                 hotkeys_ok.push(json!([name, label]));
             }
         }
+    }
+    // apps that open with the game: watch for the game starting
+    // and the main monitor's game settings, put back when it closes
+    let with_game = Arc::new(std::sync::Mutex::new(settings.with_game.clone().unwrap_or_default()));
+    let game_display = Arc::new(std::sync::Mutex::new(settings.game_display.clone().unwrap_or_default()));
+    {
+        let (apps, disp, p) = (with_game.clone(), game_display.clone(), proxy.clone());
+        let restore_file = config_dir().join("display-restore.json");
+        std::thread::spawn(move || {
+            let mut was = withgame::game_running(&withgame::running());
+            if !was {
+                gamedisplay::restore(&restore_file); // left from a crash or a power cut
+            }
+            loop {
+                let procs = withgame::running();
+                let now = withgame::game_running(&procs);
+                if now && !was {
+                    let profile = disp.lock().map(|d| d.clone()).unwrap_or_default();
+                    let _ = std::fs::create_dir_all(config_dir());
+                    gamedisplay::apply(&profile, &restore_file);
+                    let list = apps.lock().map(|a| a.clone()).unwrap_or_default();
+                    let started = withgame::start_missing(&list, &procs);
+                    if !started.is_empty() && p.send_event(UserEvent::WithGame(started)).is_err() {
+                        break;
+                    }
+                } else if was && !now {
+                    gamedisplay::restore(&restore_file);
+                }
+                was = now;
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        });
     }
     let hp = proxy.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
@@ -553,6 +714,14 @@ fn main() {
         };
         match event {
             Event::UserEvent(UserEvent::Fix(fix)) => take_fix(&mut live, fix),
+            Event::UserEvent(UserEvent::Display(v)) => push(&webview, "display", &v),
+            Event::UserEvent(UserEvent::WithGame(names)) => {
+                push(&webview, "toast", &json!(format!("Opened {}", names.join(", "))));
+            }
+            Event::UserEvent(UserEvent::Quit) => {
+                settings.save();
+                *control_flow = ControlFlow::Exit;
+            }
             Event::UserEvent(UserEvent::Show) => {
                 hidden = false;
                 show(&window, true);
@@ -683,6 +852,8 @@ fn main() {
                             "overlay": { "shown": overlay_shown, "locked": locked },
                             "overlayAuto": settings.overlay_auto.unwrap_or(false),
                             "autostart": settings.autostart.unwrap_or(true),
+                            "withGame": settings.with_game.clone().unwrap_or_default(),
+                            "gameDisplay": settings.game_display.clone().unwrap_or_default(),
                         });
                         push(target, "init", &state);
                         let (s2, p, lang) = (store.clone(), proxy.clone(), live.lang.clone());
@@ -748,6 +919,36 @@ fn main() {
                     }
                     "quit" => {
                         settings.save();
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    "apps" if who == Who::Main => {
+                        let apps: Vec<Value> = withgame::windowed_apps().into_iter().map(|(p, n)| json!([p, n])).collect();
+                        push(&webview, "apps", &json!(apps));
+                    }
+                    "withGame" if who == Who::Main => {
+                        let list: Vec<String> = msg["apps"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                        if let Ok(mut a) = with_game.lock() {
+                            *a = list.clone();
+                        }
+                        settings.with_game = Some(list);
+                        settings.save();
+                    }
+                    "display" if who == Who::Main => {
+                        let p = proxy.clone();
+                        std::thread::spawn(move || {
+                            let _ = p.send_event(UserEvent::Display(gamedisplay::now()));
+                        });
+                    }
+                    "gameDisplay" if who == Who::Main => {
+                        let prof: gamedisplay::Profile = serde_json::from_value(msg["profile"].clone()).unwrap_or_default();
+                        if let Ok(mut d) = game_display.lock() {
+                            *d = prof.clone();
+                        }
+                        settings.game_display = Some(prof);
+                        settings.save();
+                    }
+                    "uninstall" => {
+                        uninstall();
                         *control_flow = ControlFlow::Exit;
                     }
                     "drag" if who == Who::Overlay => {

@@ -106,7 +106,7 @@ window.RM = {
             case "map": return onGameMap(d);
             case "quests": return onQuests(d);
             case "mode": return setMode(d);
-            case "raid": S.raid = d || { state: "menu" }; return renderStatus();
+            case "raid": return onRaid(d);
             case "raidEnd": return onRaidEnd(d);
             case "state": return onState(d);
             case "overlay": return onOverlay(d);
@@ -384,6 +384,12 @@ function onFix(f, isNew) {
         autoVisit();
         autoTarget();
     }
+    renderDistances();
+    if (isNew) drawRoute();
+}
+
+// Everything that shows a distance from you.
+function renderDistances() {
     renderTarget();
     if (OVERLAY) renderOverlayList();
     else {
@@ -394,7 +400,17 @@ function onFix(f, isNew) {
             renderValuables();
         }
     }
-    if (isNew) drawRoute();
+}
+
+// A raid loading, starting or ending: a position from the last raid stops counting.
+function onRaid(d) {
+    const was = fixHere();
+    S.raid = d || { state: "menu" };
+    renderStatus();
+    if (was && !fixHere()) {
+        renderDistances();
+        drawRoute();
+    }
 }
 
 // Ticks visit objectives whose zone you are standing in.
@@ -414,7 +430,7 @@ function autoVisit() {
 // Keeps a target on the nearest open objective while you are in a raid, and on the nearest
 // extract once the raid has under 7 minutes left.
 function autoTarget() {
-    if (!S.prefs.autoTarget || !S.data || !S.fix) return;
+    if (!S.prefs.autoTarget || !S.data || !fixHere()) return;
     if (S.raid.state !== "raid" || !S.gameMap || S.gameMap !== S.mapId) return;
     const gm = S.mapById && S.mapById[S.gameMap];
     const c = gm && Logic.raidClock(S.raid, gm.duration, Date.now());
@@ -435,7 +451,7 @@ function autoTarget() {
 }
 
 const onGameMapNow = () => !S.gameMap || S.gameMap === S.mapId;
-const fixHere = () => (S.fix && onGameMapNow() ? S.fix : null);
+const fixHere = () => (S.fix && onGameMapNow() && Logic.fixCurrent(S.fix, S.raid, Date.now()) ? S.fix : null);
 
 function raidText() {
     const gm = S.gameMap && S.mapById && S.mapById[S.gameMap];
@@ -460,10 +476,16 @@ function renderStatus() {
     raid.style.display = text ? "" : "none";
     const fc = $("#fixChip");
     if (!S.fix) {
+        fc.style.display = "";
         fc.textContent = "No position";
         fc.className = "chip quiet";
         return;
     }
+    if (!Logic.fixCurrent(S.fix, S.raid, Date.now())) {
+        fc.style.display = "none";
+        return;
+    }
+    fc.style.display = "";
     const s = Math.max(0, Math.round((Date.now() - S.fix.at) / 1000));
     const age = s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : s < 86400 ? `${Math.floor(s / 3600)} h` : `${Math.floor(s / 86400)} d`;
     fc.textContent = `Position ${age} ago`;
@@ -1004,7 +1026,7 @@ function setTarget(t, quiet) {
 function targetInfo() {
     const t = S.st.target;
     if (!t) return null;
-    const f = S.fix && (!S.gameMap || S.gameMap === t.map) ? S.fix : null;
+    const f = S.fix && (!S.gameMap || S.gameMap === t.map) && Logic.fixCurrent(S.fix, S.raid, Date.now()) ? S.fix : null;
     if (!f) return { t, d: null };
     const d = Geo.dist(f.p, t.p);
     const bear = Geo.bearing(f.p, t.p);
@@ -1053,7 +1075,8 @@ function cycleTarget() {
     if (!S.data) return;
     if (S.gameMap && S.gameMap !== S.mapId) return toast("Open the map you're on first");
     const cur = S.st.target && S.st.target.obj ? S.st.target : null;
-    const next = Logic.nextTarget(openMarks(), S.fix ? S.fix.p : null, cur);
+    const f = fixHere();
+    const next = Logic.nextTarget(openMarks(), f ? f.p : null, cur);
     if (!next) return toast("No open objectives on this map");
     const t = S.taskById[next.task];
     setTarget({ map: S.mapId, p: next.p, label: t ? t.name : "", task: next.task, obj: next.obj });
@@ -1752,7 +1775,7 @@ function renderPlan() {
     }
     const chips = [...bring].map((id) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${esc(itemShort(id) || itemName(id))}</button>`).join("");
     box.innerHTML =
-        `<div class="dh">Raid plan · ${stops.length} · ${total >= 1000 ? (total / 1000).toFixed(1) + " km" : Math.round(total) + " m"}</div>` +
+        `<div class="dh">Raid plan · ${stops.length}${total >= 1 ? " · " + (total >= 1000 ? (total / 1000).toFixed(1) + " km" : Math.round(total) + " m") : ""}</div>` +
         (chips ? `<div class="dl">Bring</div><div class="chips">${chips}</div>` : "") +
         stops
             .map((s, i) => {

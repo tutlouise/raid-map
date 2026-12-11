@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1 (2026-12-11)
+
+- The top bar fits a narrow window (a portrait second monitor): the status chips shorten, the
+  buttons stay. Its right-hand buttons were cut off at 1080 px.
+- Distances count only from where you are in this raid. Between raids, the spot from your last
+  raid no longer measures the raid plan, extracts, valuables and quests (it read "650 m" from a
+  14 hour old position); the position chip hides until the next raid gives one.
+
 ## 0.9.0 (2026-12-10)
 
 - Removed Open with the game and While the game runs: Raid Map no longer starts other apps or

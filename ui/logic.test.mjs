@@ -105,3 +105,17 @@ test("price check finds the item named beside the pointer, else the nearest cell
     assert.equal(Logic.findItem([{ words: [w("Salewa", 5, -5)] }, { words: [w("Graphics", 300, 80), w("card", 360, 80)] }], items), "b");
     assert.equal(Logic.findItem([{ words: [w("nothing", 0, 0)] }], items), null);
 });
+
+test("a position counts only for the raid it was taken in", () => {
+    const at = (s) => new Date(s.replace(" ", "T")).getTime();
+    const fix = { at: at("2026-12-10 20:30:00") };
+    // in the raid it came from, and in the next one, which loaded after it
+    assert.equal(Logic.fixCurrent(fix, { state: "raid", loaded: "2026-12-10 20:18:21" }, at("2026-12-10 20:31:00")), true);
+    assert.equal(Logic.fixCurrent(fix, { state: "loading", loaded: "2026-12-11 18:00:00" }, at("2026-12-11 18:00:30")), false);
+    // back in the menu: gone once the raid ended
+    assert.equal(Logic.fixCurrent(fix, { state: "menu", ended: "2026-12-10 20:37:42" }, at("2026-12-10 20:38:00")), false);
+    // no game logs: 45 minutes
+    assert.equal(Logic.fixCurrent(fix, { state: "menu" }, at("2026-12-10 21:10:00")), true);
+    assert.equal(Logic.fixCurrent(fix, { state: "menu" }, at("2026-12-11 10:00:00")), false);
+    assert.equal(Logic.fixCurrent(null, { state: "raid" }, 0), false);
+});

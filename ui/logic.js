@@ -199,6 +199,21 @@
         return { elapsed, left: durationMin ? durationMin * 60 - elapsed : null };
     }
 
+    // Whether a position still says where you are: in a raid, one taken since it loaded; out of
+    // one, none taken before the raid ended. With no raid known (no game logs), one under 45 min
+    // old. A spot from the last raid measured distances for the next one (14 h old, 2026-12-11).
+    function fixCurrent(fix, raid, now) {
+        if (!fix) return false;
+        const st = raid && raid.state;
+        if (st === "raid" || st === "loading") {
+            const begin = logTime(raid.loaded || raid.started);
+            return !Number.isFinite(begin) || fix.at >= begin - 60000;
+        }
+        const ended = logTime(raid && raid.ended);
+        if (Number.isFinite(ended)) return fix.at > ended;
+        return now - fix.at < 45 * 60000;
+    }
+
     function clock(sec) {
         const neg = sec < 0;
         sec = Math.abs(sec);
@@ -236,7 +251,7 @@
         return Math.hypot(zone.p[0] - x, zone.p[2] - z) <= 6;
     }
 
-    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, nextTarget, route, findItem, logTime, raidClock, clock, leadsTo };
+    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, nextTarget, route, findItem, logTime, raidClock, fixCurrent, clock, leadsTo };
     if (typeof module !== "undefined" && module.exports) module.exports = Logic;
     else root.Logic = Logic;
 })(typeof window !== "undefined" ? window : globalThis);

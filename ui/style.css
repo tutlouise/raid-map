@@ -27,7 +27,13 @@ body.no-panel #map { right: 0; }
 }
 body.no-panel #bar { right: 10px; }
 #bar .group { display: flex; gap: 6px; align-items: center; pointer-events: auto; }
-#bar .right { margin-left: auto; }
+#bar .right { margin-left: auto; flex-shrink: 0; }
+#bar .group:first-child { flex-shrink: 0; }
+/* a narrow window (the portrait second monitor): the status chips give way, never the buttons */
+#statusGroup { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+#statusGroup .chip { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#raidChip, #fixChip { flex-shrink: 3; }
+#targetChip { flex-shrink: 1; }
 #mapPick {
     background: var(--glass); border: 1px solid var(--s0); border-radius: 10px; padding: 7px 30px 7px 12px;
     font-weight: 600; font-size: 14px; appearance: none; backdrop-filter: blur(14px);

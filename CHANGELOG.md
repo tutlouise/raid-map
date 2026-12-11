@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 (2026-12-10)
+
+Runs by itself.
+
+- Starts with Windows out of sight and opens when the game starts. Closing the window keeps it
+  reading the logs (Settings › Quit ends it; Start with Windows turns this off).
+- One copy runs: the shortcut brings the running one forward.
+- Positions the game writes to its own log (a few each raid) move you on the map without a
+  screenshot.
+- Visit objectives tick themselves when your position lands in their zone.
+- The target follows the nearest open objective while you're in a raid.
+- A finished quest clears its ticks, counts and target, and takes its hand-ins off your counts.
+- Faction from your quests; level falls back to the highest your quests needed.
+- The overlay shows when a raid starts and hides back in the menus.
+- Hotkeys another app already holds fall back to free ones; Settings lists the ones in use.
+
 ## 0.2.0 (2026-12-10)
 
 Every Questie and Tarkov Companion feature that fits Tarkov.

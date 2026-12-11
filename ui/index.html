@@ -97,18 +97,22 @@
   </section>
 
   <section id="tab-settings" class="tab">
-    <div class="row"><span>Your level</span><input type="number" id="level" min="1" max="79" placeholder="—"></div>
-    <div class="row"><span>Faction</span><select id="faction"><option value="Any">Either</option><option value="USEC">USEC</option><option value="BEAR">BEAR</option></select></div>
+    <div class="row"><span>Your level</span><input type="number" id="level" min="1" max="79" placeholder="Auto"></div>
+    <div class="row"><span>Faction</span><select id="faction"><option value="Auto">Auto</option><option value="USEC">USEC</option><option value="BEAR">BEAR</option><option value="Any">Either</option></select></div>
     <div class="row"><span>Language</span><select id="lang"></select></div>
     <label class="row"><span>Show locked quests in All</span><input type="checkbox" id="spoilers"></label>
     <label class="row"><span>Hide finished quests in All</span><input type="checkbox" id="hideDone"></label>
     <label class="row"><span>Follow on new screenshot</span><input type="checkbox" id="followPref"></label>
     <label class="row"><span>Switch map from the game</span><input type="checkbox" id="autoMap"></label>
     <label class="row"><span>Raid summary after each raid</span><input type="checkbox" id="summaryPref"></label>
+    <label class="row"><span>Target the nearest objective</span><input type="checkbox" id="targetPref"></label>
+    <label class="row"><span>Overlay during raids</span><input type="checkbox" id="overlayAuto"></label>
+    <label class="row"><span>Start with Windows</span><input type="checkbox" id="autostart"></label>
     <label class="row"><span>Always on top</span><input type="checkbox" id="onTop"></label>
     <div class="row"><span>Overlay</span><button id="overlayToggle" class="mini">Show</button></div>
     <dl id="hotkeys"></dl>
     <button id="refreshData" class="wide">Update game data</button>
+    <button id="quit" class="wide">Quit</button>
     <dl id="paths"></dl>
     <p class="fine">Map art and data: tarkov.dev. Position: screenshot file names. Quests: the game's logs.</p>
   </section>

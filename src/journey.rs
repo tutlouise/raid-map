@@ -53,7 +53,7 @@ impl Journey {
             LogEvent::RaidStarted { at } => json!({ "k": "start", "at": at }),
             LogEvent::ProfileLoaded { at } => json!({ "k": "menu", "at": at }),
             LogEvent::MatchAborted { at } => json!({ "k": "abort", "at": at }),
-            LogEvent::Mode { .. } => return None,
+            LogEvent::Mode { .. } | LogEvent::Position { .. } => return None,
         };
         if !self.keys.insert(key(&entry)) {
             return None;

@@ -76,10 +76,21 @@
     // Where b lies relative to where the player faces: 0 ahead, 90 to the right.
     const relative = (bear, yaw) => ((((bear - yaw) % 360) + 360) % 360);
 
+    // Is game point (x, z) inside a zone outline of [x, z] corners?
+    function inPoly(pts, x, z) {
+        let inside = false;
+        for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+            const [xi, zi] = pts[i];
+            const [xj, zj] = pts[j];
+            if (zi > z !== zj > z && x < ((xj - xi) * (z - zi)) / (zj - zi) + xi) inside = !inside;
+        }
+        return inside;
+    }
+
     // [lat, lng] back to game x, z.
     const unpos = (ll) => [ll.lng, ll.lat];
 
-    const Geo = { rotate, makeCRS, pos, unpos, bounds, inBox, floorOf, rotationFor, dist, bearing, relative };
+    const Geo = { rotate, makeCRS, pos, unpos, inPoly, bounds, inBox, floorOf, rotationFor, dist, bearing, relative };
     if (typeof module !== "undefined" && module.exports) module.exports = Geo;
     else root.Geo = Geo;
 })(typeof window !== "undefined" ? window : globalThis);

@@ -76,7 +76,7 @@ const DEFAULT_PREFS = {
         switches: true, bosses: true, hazards: true, weapons: false, loose: false, containers: false, spawns: false, labels: true,
     },
     questFilter: "active", traders: [], style: "svg", panel: true, follow: true, autoMap: true, hideDone: true, tab: "quests", lastMap: null,
-    level: null, faction: "Any", lang: "en", spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
+    level: null, faction: "Auto", lang: "en", autoTarget: true, spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
 };
 
 const blankState = () => ({ objs: {}, prog: {}, cleared: {}, pins: {}, hideout: {}, have: {}, target: null });
@@ -134,7 +134,11 @@ function onInit(d) {
     for (const m of ["regular", "pve"]) S.allState[m] = normState(d.state && d.state[m]);
     S.st = S.allState[S.mode];
     if (d.map) noteGameMap(d.map);
-    if (!OVERLAY) $("#onTop").checked = !!d.onTop;
+    if (!OVERLAY) {
+        $("#onTop").checked = !!d.onTop;
+        $("#overlayAuto").checked = d.overlayAuto !== false;
+        $("#autostart").checked = d.autostart !== false;
+    }
     applyPrefsToUI();
     onOverlay(S.overlay);
     loadOverview();
@@ -144,8 +148,45 @@ const toFix = (f) => ({ p: [f.x, f.y, f.z], yaw: f.yaw, at: f.at });
 
 function onQuests(d) {
     if (d.mode !== S.mode) return;
+    const before = S.quests.states;
     S.quests = { states: d.states || {}, manual: d.manual || {} };
+    if (!OVERLAY && S.overview && S.questsSeen) finishedNow(before);
+    S.questsSeen = !!S.overview;
     refreshQuestViews();
+    if (!OVERLAY) {
+        renderProfile();
+        autoTarget();
+    }
+}
+
+// A quest just finished: its hand-ins left your stash, its ticks and counts are history.
+function finishedNow(before) {
+    let changed = false;
+    for (const t of S.overview.tasks) {
+        if (S.quests.states[t.id] !== "done" || before[t.id] === "done") continue;
+        for (const o of t.objectives) {
+            if (o.type === "giveItem" && (o.items || []).length === 1 && S.st.have[o.items[0]]) {
+                const left = S.st.have[o.items[0]] - (o.count || 1);
+                if (left > 0) S.st.have[o.items[0]] = left;
+                else delete S.st.have[o.items[0]];
+            }
+            delete S.st.objs[o.id];
+            delete S.st.prog[o.id];
+        }
+        if (S.st.target && S.st.target.task === t.id) S.st.target = null;
+        toast(`${t.name} finished`);
+        changed = true;
+    }
+    if (changed) saveState();
+}
+
+function renderProfile() {
+    const p = profile();
+    $("#level").value = S.prefs.level || "";
+    $("#level").placeholder = p.auto.level > 1 ? `${p.auto.level}+` : "Auto";
+    const sel = $("#faction");
+    sel.value = S.prefs.faction || "Auto";
+    sel.options[0].textContent = p.auto.faction ? `Auto (${p.auto.faction})` : "Auto";
 }
 
 function refreshQuestViews() {
@@ -328,9 +369,43 @@ function onFix(f, isNew) {
     if (S.floor === "auto") applyFloor();
     if (isNew && (S.prefs.follow || OVERLAY) && S.map && onGameMapNow()) S.map.panTo(Geo.pos(S.fix.p), { animate: true, duration: 0.35 });
     renderStatus();
+    if (!OVERLAY && isNew) {
+        autoVisit();
+        autoTarget();
+    }
     renderTarget();
     if (OVERLAY) renderOverlayList();
     else if (S.selTask || S.prefs.tab === "quests") renderQuests();
+}
+
+// Ticks visit objectives whose zone you are standing in.
+function autoVisit() {
+    const f = fixHere();
+    if (!f || !S.data || (S.gameMap && S.gameMap !== S.mapId)) return;
+    for (const q of openMarks()) {
+        if (q.kind !== "visit" || !Logic.visited(q, f.p, Geo.inPoly)) continue;
+        const t = S.taskById[q.task];
+        const o = t && t.objectives.find((x) => x.id === q.obj);
+        if (!o) continue;
+        tickObjective(q.obj);
+        toast(`Done: ${o.text}`);
+    }
+}
+
+// Keeps a target on the nearest open objective while you are in a raid.
+function autoTarget() {
+    if (!S.prefs.autoTarget || !S.data || !S.fix) return;
+    if (S.raid.state !== "raid" || !S.gameMap || S.gameMap !== S.mapId) return;
+    const t = S.st.target;
+    const stale = !t || t.map !== S.mapId || (t.obj && (S.st.objs[t.obj] || taskState(t.task) !== "active"));
+    if (!stale) return;
+    const next = Logic.nextTarget(openMarks(), S.fix.p, null);
+    if (!next) {
+        if (t && t.obj) setTarget(null, true);
+        return;
+    }
+    const task = S.taskById[next.task];
+    setTarget({ map: S.mapId, p: next.p, label: task ? task.name : "", task: next.task, obj: next.obj }, true);
 }
 
 const onGameMapNow = () => !S.gameMap || S.gameMap === S.mapId;
@@ -711,11 +786,11 @@ function drawPins() {
 
 /* ---------- target (the arrow) ---------- */
 
-function setTarget(t) {
+function setTarget(t, quiet) {
     S.st.target = t;
     saveState();
     renderTarget();
-    if (t && S.map && t.map === S.mapId && !OVERLAY) {
+    if (t && S.map && t.map === S.mapId && !OVERLAY && !quiet) {
         const f = fixHere();
         const pts = [Geo.pos(t.p)].concat(f ? [Geo.pos(f.p)] : []);
         if (pts.length > 1) S.map.flyToBounds(L.latLngBounds(pts).pad(0.35), { maxZoom: S.def.maxZoom - 0.5, duration: 0.5 });
@@ -730,7 +805,8 @@ function targetInfo() {
     if (!f) return { t, d: null };
     const d = Geo.dist(f.p, t.p);
     const bear = Geo.bearing(f.p, t.p);
-    const rot = f.yaw === null || f.yaw === undefined ? null : Geo.relative(bear, f.yaw);
+    // with a heading the arrow is relative to where you face; without one it points on the map
+    const rot = f.yaw === null || f.yaw === undefined ? (S.def && t.map === S.mapId ? Geo.rotationFor(S.def, bear) : null) : Geo.relative(bear, f.yaw);
     return { t, d, dy: t.p[1] - f.p[1], rot };
 }
 
@@ -782,18 +858,25 @@ function cycleTarget() {
 
 const taskState = (id) => S.quests.states[id] || null;
 
+// Your level and faction: what you set, else what your quests show.
+function profile() {
+    const auto = S.overview ? Logic.inferProfile(S.overview.tasks, S.quests.states) : { faction: null, level: null };
+    const faction = S.prefs.faction === "Auto" || !S.prefs.faction ? auto.faction || "Any" : S.prefs.faction;
+    return { level: S.prefs.level || auto.level, faction, auto };
+}
+
 function flagsOk(t) {
     const f = S.prefs.flags;
     if (f.kappa && !t.kappa) return false;
     if (f.lightkeeper && !t.lightkeeper) return false;
     if (f.hereOnly && !onMapTask(t)) return false;
-    return Logic.factionOk(t, S.prefs);
+    return Logic.factionOk(t, profile());
 }
 
 function passFilter(t, f = S.prefs.questFilter) {
     const st = taskState(t.id);
     if (f === "active") return st === "active";
-    if (f === "available") return Logic.available(t, S.quests.states, S.prefs);
+    if (f === "available") return Logic.available(t, S.quests.states, profile());
     if (S.prefs.hideDone && (st === "done" || st === "failed")) return false;
     if (!S.prefs.spoilers && !st && !Logic.unlocked(t, S.quests.states)) return false;
     return true;
@@ -1018,7 +1101,7 @@ function questCard(t, onMap) {
 
 // Like Questie's level colours: red above your level, yellow at it, grey far below.
 function levelClass(t) {
-    const me = S.prefs.level;
+    const me = profile().level;
     if (!me || !t.minLevel || taskState(t.id)) return "";
     if (t.minLevel > me) return "lv-high";
     if (t.minLevel >= me - 2) return "lv-even";
@@ -1483,7 +1566,8 @@ function renderJournal() {
         return [all.filter((t) => taskState(t.id) === "done").length, all.length];
     };
     const bar = (label, [a, b]) => `<div class="pbar"><div><span>${label}</span><b>${a} / ${b}</b></div><div class="prog"><i style="width:${b ? (100 * a) / b : 0}%"></i></div></div>`;
-    const fac = (t) => Logic.factionOk(t, S.prefs);
+    const prof = profile();
+    const fac = (t) => Logic.factionOk(t, prof);
     const bars = [["Kappa", count((t) => t.kappa && fac(t))], ["Lightkeeper", count((t) => t.lightkeeper && fac(t))], ["All quests", count(fac)]];
     let html = bars.filter(([, c]) => c[1]).map(([l, c]) => bar(l, c)).join("");
     const j = S.journey;
@@ -1622,8 +1706,8 @@ function applyPrefsToUI() {
     $("#hideDone").checked = S.prefs.hideDone;
     $("#spoilers").checked = S.prefs.spoilers;
     $("#summaryPref").checked = S.prefs.summary;
-    $("#level").value = S.prefs.level || "";
-    $("#faction").value = S.prefs.faction || "Any";
+    renderProfile();
+    $("#targetPref").checked = S.prefs.autoTarget;
     $("#lang").value = S.prefs.lang || "en";
     showTab(S.prefs.tab || "quests");
     const p = $("#paths");
@@ -1858,11 +1942,20 @@ function wire() {
     $("#level").addEventListener("change", (e) => {
         const v = Math.max(0, Math.min(79, parseInt(e.target.value, 10) || 0));
         setPref("level", v || null);
+        renderProfile();
     });
     $("#faction").addEventListener("change", (e) => {
         setPref("faction", e.target.value);
         renderNeeded();
+        renderProfile();
     });
+    $("#targetPref").addEventListener("change", (e) => {
+        setPref("autoTarget", e.target.checked, false);
+        autoTarget();
+    });
+    $("#overlayAuto").addEventListener("change", (e) => send({ cmd: "overlayAuto", on: e.target.checked }));
+    $("#autostart").addEventListener("change", (e) => send({ cmd: "autostart", on: e.target.checked }));
+    $("#quit").addEventListener("click", () => send({ cmd: "quit" }));
     $("#lang").addEventListener("change", (e) => {
         setPref("lang", e.target.value, false);
         toast("Loading…");

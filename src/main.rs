@@ -42,6 +42,10 @@ struct Settings {
     overlay: Option<[i32; 4]>,
     overlay_shown: Option<bool>,
     overlay_locked: Option<bool>,
+    /// Show the overlay while a raid runs, hide it in the menus.
+    overlay_auto: Option<bool>,
+    /// Start with Windows, hidden until the game starts.
+    autostart: Option<bool>,
 }
 
 fn config_dir() -> PathBuf {
@@ -73,6 +77,8 @@ enum Who {
 
 enum UserEvent {
     Fix(screens::Fix),
+    /// Another start of the app asked this one to show itself.
+    Show,
     Logs(logs::Batch),
     Ipc(Who, String),
     Hotkey(u32),
@@ -236,22 +242,17 @@ fn push(wv: &WebView, kind: &str, payload: &Value) {
 }
 
 /// Hotkeys that work while the game has focus.
-const HOTKEYS: [(&str, &str); 5] = [
-    ("overlay", "Ctrl+Alt+M"),
-    ("lock", "Ctrl+Alt+L"),
-    ("zoomIn", "Ctrl+Alt+Up"),
-    ("zoomOut", "Ctrl+Alt+Down"),
-    ("next", "Ctrl+Alt+N"),
-];
-
-fn hotkeys() -> Vec<(HotKey, &'static str)> {
-    let m = Some(Modifiers::CONTROL | Modifiers::ALT);
+/// Hotkeys that work while the game has focus: for each, the keys to try in order (another app
+/// may own the first).
+fn hotkeys() -> Vec<(&'static str, Vec<(HotKey, &'static str)>)> {
+    let ca = Some(Modifiers::CONTROL | Modifiers::ALT);
+    let cs = Some(Modifiers::CONTROL | Modifiers::SHIFT);
     vec![
-        (HotKey::new(m, Code::KeyM), "overlay"),
-        (HotKey::new(m, Code::KeyL), "lock"),
-        (HotKey::new(m, Code::ArrowUp), "zoomIn"),
-        (HotKey::new(m, Code::ArrowDown), "zoomOut"),
-        (HotKey::new(m, Code::KeyN), "next"),
+        ("overlay", vec![(HotKey::new(ca, Code::KeyM), "Ctrl+Alt+M"), (HotKey::new(cs, Code::KeyM), "Ctrl+Shift+M"), (HotKey::new(ca, Code::KeyO), "Ctrl+Alt+O")]),
+        ("lock", vec![(HotKey::new(ca, Code::KeyL), "Ctrl+Alt+L"), (HotKey::new(cs, Code::KeyL), "Ctrl+Shift+L"), (HotKey::new(ca, Code::KeyK), "Ctrl+Alt+K")]),
+        ("zoomIn", vec![(HotKey::new(ca, Code::ArrowUp), "Ctrl+Alt+Up"), (HotKey::new(ca, Code::PageUp), "Ctrl+Alt+PgUp")]),
+        ("zoomOut", vec![(HotKey::new(ca, Code::ArrowDown), "Ctrl+Alt+Down"), (HotKey::new(ca, Code::PageDown), "Ctrl+Alt+PgDn")]),
+        ("next", vec![(HotKey::new(ca, Code::KeyN), "Ctrl+Alt+N"), (HotKey::new(cs, Code::KeyN), "Ctrl+Shift+N"), (HotKey::new(ca, Code::KeyJ), "Ctrl+Alt+J")]),
     ]
 }
 
@@ -284,11 +285,62 @@ fn build_webview(
         .expect("webview")
 }
 
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+
+/// Puts this exe in (or takes it out of) the per-user Run key, started with --background.
+fn set_autostart(on: bool) {
+    let Ok((key, _)) = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER).create_subkey(RUN_KEY) else { return };
+    if on {
+        if let Ok(exe) = std::env::current_exe() {
+            if exe.components().any(|c| c.as_os_str() == "target") {
+                return; // a build being tested, not the installed copy
+            }
+            let _ = key.set_value("Raid Map", &format!("\"{}\" --background", exe.display()));
+        }
+    } else {
+        let _ = key.delete_value("Raid Map");
+    }
+}
+
+/// One copy runs: a second start wakes the first and quits. Returns false in the second.
+fn single_instance(proxy: EventLoopProxy<UserEvent>) -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForSingleObject, INFINITE};
+    let name: Vec<u16> = "Local\\RaidMap.Show\0".encode_utf16().collect();
+    // SAFETY: a named auto-reset event; the name is NUL-terminated UTF-16.
+    let handle = unsafe { CreateEventW(std::ptr::null(), 0, 0, name.as_ptr()) };
+    if handle.is_null() {
+        return true;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe { SetEvent(handle) };
+        return false;
+    }
+    let h = handle as usize;
+    std::thread::spawn(move || loop {
+        // SAFETY: the handle stays open for the life of the process.
+        unsafe { WaitForSingleObject(h as _, INFINITE) };
+        if proxy.send_event(UserEvent::Show).is_err() {
+            break;
+        }
+    });
+    true
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
 fn main() {
     let mut settings = Settings::load();
+    let background = std::env::args().any(|a| a == "--background");
     let store = Arc::new(data::Store::new(cache_dir()));
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy: EventLoopProxy<UserEvent> = event_loop.create_proxy();
+    if !single_instance(proxy.clone()) {
+        return;
+    }
+    set_autostart(settings.autostart.unwrap_or(true));
 
     // main window
     let mut wb = WindowBuilder::new().with_title("Raid Map").with_window_icon(icon()).with_min_inner_size(PhysicalSize::new(420, 360));
@@ -306,10 +358,12 @@ fn main() {
                 .with_inner_size(PhysicalSize::new(size.width.saturating_sub(80), size.height.saturating_sub(140)));
         }
     }
-    let window = wb.with_always_on_top(settings.on_top.unwrap_or(false)).build(&event_loop).expect("window");
+    let window = wb.with_always_on_top(settings.on_top.unwrap_or(false)).with_visible(!background).build(&event_loop).expect("window");
     if settings.maximized.unwrap_or(settings.window.is_none()) {
         window.set_maximized(true);
     }
+    let mut hidden = background;
+    let mut overlay_auto_shown = false;
 
     // overlay: a small see-through map over the game, never focused, clicks pass through when locked
     let [ox, oy, ow, oh] = settings.overlay.unwrap_or_else(|| {
@@ -342,14 +396,13 @@ fn main() {
 
     // hotkeys
     let hotkey_manager = GlobalHotKeyManager::new().ok();
-    let keys = hotkeys();
     let mut hotkey_names: HashMap<u32, &'static str> = HashMap::new();
-    let mut hotkeys_ok = Vec::new();
+    let mut hotkeys_ok: Vec<Value> = Vec::new();
     if let Some(m) = &hotkey_manager {
-        for (k, name) in &keys {
-            if m.register(*k).is_ok() {
+        for (name, tries) in hotkeys() {
+            if let Some((k, label)) = tries.into_iter().find(|(k, _)| m.register(*k).is_ok()) {
                 hotkey_names.insert(k.id(), name);
-                hotkeys_ok.push(*name);
+                hotkeys_ok.push(json!([name, label]));
             }
         }
     }
@@ -396,7 +449,7 @@ fn main() {
         "version": VERSION,
         "screenshots": shots_dir.as_ref().map(|p| p.display().to_string()),
         "logs": logs_dir.as_ref().map(|p| p.display().to_string()),
-        "hotkeys": HOTKEYS.iter().filter(|(n, _)| hotkeys_ok.contains(n)).map(|(n, k)| json!([n, k])).collect::<Vec<_>>(),
+        "hotkeys": hotkeys_ok,
     });
 
     event_loop.run(move |event, _, control_flow| {
@@ -407,21 +460,33 @@ fn main() {
                 push(wv, kind, v);
             }
         };
+        let take_fix = |live: &mut Live, fix: screens::Fix| {
+            if live.trail.last().is_none_or(|l| fix.at.saturating_sub(l.at) > 45 * 60 * 1000) {
+                live.trail.clear(); // a gap this long is a new raid
+            }
+            live.trail.push(fix.clone());
+            if live.trail.len() > 400 {
+                live.trail.remove(0);
+            }
+            live.fix = Some(fix.clone());
+            to_all("fix", &json!(fix));
+        };
         match event {
-            Event::UserEvent(UserEvent::Fix(fix)) => {
-                if live.trail.last().is_none_or(|l| fix.at.saturating_sub(l.at) > 45 * 60 * 1000) {
-                    live.trail.clear(); // a gap this long is a new raid
-                }
-                live.trail.push(fix.clone());
-                if live.trail.len() > 400 {
-                    live.trail.remove(0);
-                }
-                live.fix = Some(fix.clone());
-                to_all("fix", &json!(fix));
+            Event::UserEvent(UserEvent::Fix(fix)) => take_fix(&mut live, fix),
+            Event::UserEvent(UserEvent::Show) => {
+                hidden = false;
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
             }
             Event::UserEvent(UserEvent::Logs(batch)) => {
                 let mode = batch.mode.clone();
                 let mut changed = false;
+                if batch.opened && hidden {
+                    // the game just started
+                    hidden = false;
+                    window.set_visible(true);
+                }
                 for e in &batch.events {
                     let fresh = journey_for(&mut live, &mode).note(e).is_some();
                     match e {
@@ -446,11 +511,28 @@ fn main() {
                         logs::LogEvent::RaidStarted { at } => {
                             live.raid["state"] = json!("raid");
                             live.raid["started"] = json!(at);
+                            if batch.live && settings.overlay_auto.unwrap_or(true) && !overlay_shown {
+                                overlay_shown = true;
+                                overlay_auto_shown = true;
+                                overlay.set_visible(true);
+                                to_all("overlay", &json!({ "shown": true, "locked": locked }));
+                            }
+                        }
+                        logs::LogEvent::Position { x, y, z, .. } => {
+                            if batch.live {
+                                take_fix(&mut live, screens::Fix { x: *x, y: *y, z: *z, yaw: None, at: now_ms() });
+                            }
                         }
                         logs::LogEvent::ProfileLoaded { at } => {
                             if live.raid["state"] == "raid" {
                                 live.raid["state"] = json!("menu");
                                 live.raid["ended"] = json!(at);
+                                if batch.live && overlay_auto_shown {
+                                    overlay_auto_shown = false;
+                                    overlay_shown = false;
+                                    overlay.set_visible(false);
+                                    to_all("overlay", &json!({ "shown": false, "locked": locked }));
+                                }
                                 if batch.live && fresh {
                                     let mut r = live.raid.clone();
                                     let j = journey_for(&mut live, &mode);
@@ -486,6 +568,7 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Hotkey(id)) => match hotkey_names.get(&id).copied() {
                 Some("overlay") => {
+                    overlay_auto_shown = false;
                     overlay_shown = !overlay_shown;
                     overlay.set_visible(overlay_shown);
                     settings.overlay_shown = Some(overlay_shown);
@@ -520,6 +603,8 @@ fn main() {
                             "onTop": settings.on_top.unwrap_or(false), "ui": settings.ui, "raid": live.raid,
                             "state": { "regular": load_state("regular"), "pve": load_state("pve") },
                             "overlay": { "shown": overlay_shown, "locked": locked },
+                            "overlayAuto": settings.overlay_auto.unwrap_or(true),
+                            "autostart": settings.autostart.unwrap_or(true),
                         });
                         push(target, "init", &state);
                         let (s2, p, lang) = (store.clone(), proxy.clone(), live.lang.clone());
@@ -567,10 +652,25 @@ fn main() {
                         settings.save();
                     }
                     "overlay" => {
+                        overlay_auto_shown = false;
                         overlay_shown = msg["shown"].as_bool().unwrap_or(!overlay_shown);
                         overlay.set_visible(overlay_shown);
                         settings.overlay_shown = Some(overlay_shown);
                         to_all("overlay", &json!({ "shown": overlay_shown, "locked": locked }));
+                    }
+                    "overlayAuto" => {
+                        settings.overlay_auto = msg["on"].as_bool();
+                        settings.save();
+                    }
+                    "autostart" => {
+                        let on = msg["on"].as_bool().unwrap_or(true);
+                        settings.autostart = Some(on);
+                        settings.save();
+                        set_autostart(on);
+                    }
+                    "quit" => {
+                        settings.save();
+                        *control_flow = ControlFlow::Exit;
                     }
                     "drag" if who == Who::Overlay => {
                         let _ = overlay.drag_window();
@@ -607,7 +707,13 @@ fn main() {
             }
             Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } if window_id == main_id => {
                 settings.save();
-                *control_flow = ControlFlow::Exit;
+                if settings.autostart.unwrap_or(true) {
+                    // keep reading the logs (journal, overlay, hotkeys); the shortcut or the next game start brings it back
+                    hidden = true;
+                    window.set_visible(false);
+                } else {
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             _ => {}
         }

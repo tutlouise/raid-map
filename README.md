@@ -25,9 +25,13 @@ A live map for Escape from Tarkov on your second screen.
   traders, skills, build time.
 - **Journal:** every raid from the logs with its map, length and quest messages; Kappa and quest
   progress. A summary after each raid asks about objectives the game doesn't report.
-- **In raid:** a raid timer, an overlay (Ctrl+Alt+M) that shows the map, the target and the
-  nearest objectives over the game without taking focus, Ctrl+Alt+L to move it, Ctrl+Alt+Up and
-  Down to zoom. Spots you've looted can be marked cleared; right-click the map for a pin.
+- **In raid:** a raid timer, an overlay that shows the map, the target and the nearest
+  objectives over the game without taking focus. It shows itself when a raid starts. Hotkeys
+  (Settings lists them; another app holding one moves it to a free key): overlay, move overlay,
+  zoom, next objective. Spots you've looted can be marked cleared; right-click the map for a pin.
+- **Automatic:** starts with Windows and opens with the game, positions the game logs move you
+  without a screenshot, visit objectives tick when you reach them, the target follows the
+  nearest objective, your faction comes from your quests.
 - Every language tarkov.dev has.
 
 Map pictures, positions and names come from [tarkov.dev](https://tarkov.dev)'s public data,
@@ -38,7 +42,7 @@ cached on disk so the map also works offline.
 1. Start `raid-map.exe`. The first start puts it on your second monitor.
 2. Play. Press Print Screen (or whatever Settings › Controls › Make screenshot is bound to) when
    you want to see where you are.
-3. Set your level and faction in Settings, and your built hideout levels in Hideout.
+3. Set your built hideout levels in Hideout once (the game logs nothing about them).
 
 The overlay draws over the game in borderless or windowed mode; exclusive full screen hides it.
 

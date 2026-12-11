@@ -120,7 +120,31 @@
         return tasks.filter((t) => (t.requires || []).includes(id));
     }
 
-    const Logic = { factionOk, levelOk, unlocked, available, openObjectives, needed, nextTarget, logTime, raidClock, clock, leadsTo };
+    // What your quests say about you: a faction-only quest you have started or finished gives
+    // your faction; the highest level any of them needed is a floor for your level.
+    function inferProfile(tasks, states) {
+        let faction = null;
+        let level = 0;
+        for (const t of tasks) {
+            const st = states[t.id];
+            if (st !== "active" && st !== "done") continue;
+            if (t.faction === "USEC" || t.faction === "BEAR") faction = t.faction;
+            if (t.minLevel > level) level = t.minLevel;
+        }
+        return { faction, level: level || null };
+    }
+
+    // A screenshot or logged position inside a visit zone (with some room for height) is a visit.
+    function visited(zone, p, inPoly) {
+        const [x, y, z] = p;
+        const lo = (zone.bottom ?? zone.p[1]) - 3;
+        const hi = (zone.top ?? zone.p[1]) + 3;
+        if (y < lo || y > hi) return false;
+        if (zone.outline && zone.outline.length >= 3) return inPoly(zone.outline, x, z);
+        return Math.hypot(zone.p[0] - x, zone.p[2] - z) <= 6;
+    }
+
+    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, nextTarget, logTime, raidClock, clock, leadsTo };
     if (typeof module !== "undefined" && module.exports) module.exports = Logic;
     else root.Logic = Logic;
 })(typeof window !== "undefined" ? window : globalThis);

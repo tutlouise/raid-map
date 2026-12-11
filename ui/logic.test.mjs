@@ -61,6 +61,20 @@ test("the raid clock counts down from the map's raid length", () => {
     assert.equal(Logic.raidClock({ state: "menu" }, 40, now), null);
 });
 
+test("faction and a level floor come from the quests you have", () => {
+    const tasks = [task("a", { faction: "USEC", minLevel: 12 }), task("b", { minLevel: 20 }), task("c", { faction: "BEAR", minLevel: 30 })];
+    assert.deepEqual(Logic.inferProfile(tasks, { a: "done", b: "active" }), { faction: "USEC", level: 20 });
+    assert.deepEqual(Logic.inferProfile(tasks, {}), { faction: null, level: null });
+});
+
+test("a position inside a visit zone counts as a visit", () => {
+    const zone = { p: [5, 0, 5], outline: [[0, 0], [10, 0], [10, 10], [0, 10]], top: 4, bottom: -1 };
+    assert.equal(Logic.visited(zone, [5, 1, 5], Geo.inPoly), true);
+    assert.equal(Logic.visited(zone, [15, 1, 5], Geo.inPoly), false);
+    assert.equal(Logic.visited(zone, [5, 20, 5], Geo.inPoly), false); // a floor above
+    assert.equal(Logic.visited({ p: [0, 0, 0] }, [4, 0, 0], Geo.inPoly), true);
+});
+
 test("bearing: north is +z, east is +x; relative turns with the player", () => {
     assert.equal(Math.round(Geo.bearing([0, 0, 0], [0, 0, 10])), 0);
     assert.equal(Math.round(Geo.bearing([0, 0, 0], [10, 0, 0])), 90);

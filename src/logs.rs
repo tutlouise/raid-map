@@ -29,6 +29,8 @@ pub enum LogEvent {
     ProfileLoaded { at: String },
     /// Matching was aborted or cancelled before a raid.
     MatchAborted { at: String },
+    /// The game logged where you are (it does when movement stutters: a few times a raid).
+    Position { x: f64, y: f64, z: f64, at: String },
 }
 
 /// A batch from one log folder, with the mode that folder was played in.
@@ -38,6 +40,8 @@ pub struct Batch {
     pub events: Vec<LogEvent>,
     /// True for events read while the game writes them (not the start-up replay).
     pub live: bool,
+    /// The first batch from a log folder that appeared while running: the game just started.
+    pub opened: bool,
 }
 
 fn header_re() -> &'static Regex {
@@ -93,6 +97,7 @@ fn parse_line(at: &str, line: &str, out: &mut Vec<LogEvent>) {
     static SCENE: OnceLock<Regex> = OnceLock::new();
     static LOCATION: OnceLock<Regex> = OnceLock::new();
     static MODE: OnceLock<Regex> = OnceLock::new();
+    static POS: OnceLock<Regex> = OnceLock::new();
     if line.contains("|output|") {
         return;
     }
@@ -105,6 +110,13 @@ fn parse_line(at: &str, line: &str, out: &mut Vec<LogEvent>) {
         let re = LOCATION.get_or_init(|| Regex::new(r"Location: ([^,\s]+)").unwrap());
         if let Some(c) = re.captures(line) {
             out.push(LogEvent::MapLocation { name_id: c[1].to_string(), at: at.into() });
+        }
+    } else if line.contains("|application|Reason:") && line.contains("Position:(") {
+        let re = POS.get_or_init(|| Regex::new(r"Position:\((-?[0-9.]+), (-?[0-9.]+), (-?[0-9.]+)\)").unwrap());
+        if let Some(c) = re.captures(line) {
+            if let (Ok(x), Ok(y), Ok(z)) = (c[1].parse(), c[2].parse(), c[3].parse()) {
+                out.push(LogEvent::Position { x, y, z, at: at.into() });
+            }
         }
     } else if line.contains("|application|GameStarted:") {
         out.push(LogEvent::RaidStarted { at: at.into() });
@@ -266,12 +278,13 @@ pub fn follow(logs: PathBuf, tx: Sender<Batch>) {
                 let mut t = FolderTail::default();
                 let events = t.read(&folder);
                 mode = folder_mode(&events, "regular");
-                if !events.is_empty() && tx.send(Batch { mode: mode.clone(), events, live: false }).is_err() {
+                if !events.is_empty() && tx.send(Batch { mode: mode.clone(), events, live: false, opened: false }).is_err() {
                     return;
                 }
                 current = Some(folder);
                 tail = t;
             }
+            let mut opened = false;
             loop {
                 std::thread::sleep(Duration::from_millis(1000));
                 if let Some(newest) = folders(&logs).pop() {
@@ -279,6 +292,7 @@ pub fn follow(logs: PathBuf, tx: Sender<Batch>) {
                         current = Some(newest);
                         tail = FolderTail::default();
                         mode = "regular".into();
+                        opened = true;
                     }
                 }
                 let Some(folder) = current.as_ref() else { continue };
@@ -287,9 +301,10 @@ pub fn follow(logs: PathBuf, tx: Sender<Batch>) {
                     continue;
                 }
                 mode = folder_mode(&events, &mode);
-                if tx.send(Batch { mode: mode.clone(), events, live: true }).is_err() {
+                if tx.send(Batch { mode: mode.clone(), events, live: true, opened }).is_err() {
                     return;
                 }
+                opened = false;
             }
         })
         .expect("spawn log reader");
@@ -322,6 +337,14 @@ mod tests {
                 LogEvent::MapLocation { name_id: "TarkovStreets".into(), at: "2026-12-10 18:50:57.445".into() },
             ]
         );
+    }
+
+    #[test]
+    fn reads_positions_the_game_logs() {
+        let text = "2026-12-10 19:25:01.916|1.3.5.1.48982|Info|application|Reason:PacketsQueue, Position:(160.640, 1.155, -191.373), SpeedLimit:4.02, CurrentState:Run, StrengthSummaryLevel:2, WalkSpeedLimit:1\n";
+        let mut out = Vec::new();
+        Parser::default().feed(text, &mut out);
+        assert_eq!(out, vec![LogEvent::Position { x: 160.64, y: 1.155, z: -191.373, at: "2026-12-10 19:25:01.916".into() }]);
     }
 
     #[test]

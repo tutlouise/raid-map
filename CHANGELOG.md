@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0 (2026-12-10)
+
+Every quest and map in full.
+
+- Each objective lists its conditions: targets, body part, distance, weapon and mods, gear you
+  must or mustn't wear, time of day, how you must extract, keys, effects, dogtag level, durability.
+- Quest detail: its picture, items you get at the start, what fails it, the wait before it opens.
+- Map tab: a card per map (players, raid time, level limit, keys to enter, its story).
+- Bosses with their portrait, escorts and late spawns; BTR stops on Woods and Streets.
+- The target shows its compass direction.
+- Extracts no longer all claim one switch the data ties to every exit (Customs).
+- Never takes focus from the game: over the game the window opens on its monitor unfocused.
+
 ## 0.4.0 (2026-12-10)
 
 Stays on your second monitor, easier to use.

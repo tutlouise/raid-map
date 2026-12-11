@@ -255,6 +255,102 @@ impl Data {
         self.tr.get(k).cloned().unwrap_or_else(|| k.to_string())
     }
 
+    fn ts(&self, s: &str) -> String {
+        self.tr.get(s).cloned().unwrap_or_else(|| s.to_string())
+    }
+
+    fn mob_name(&self, mob: &str) -> String {
+        self.mobs.get(mob).map(|x| self.t(&x["name"])).unwrap_or_else(|| self.ts(mob))
+    }
+
+    /// Everything an objective asks beyond its text: who, where on the body, how far, with what,
+    /// wearing what, when, how you leave, which keys. Item ids land in `note` for the names table.
+    fn conditions(&self, o: &Value, note: &mut dyn FnMut(&Value)) -> Value {
+        let mut c = Map::new();
+        let strs = |v: &Value| -> Vec<String> {
+            let mut out: Vec<String> = arr(v).filter_map(|x| x.as_str()).map(|x| self.ts(x)).collect();
+            out.dedup();
+            out
+        };
+        let targets: Vec<String> = arr(&o["targetNames"]).filter_map(|x| x.as_str()).map(|x| self.mob_name(x)).collect();
+        if !targets.is_empty() && o["type"] == "shoot" {
+            c.insert("targets".into(), json!(targets));
+        }
+        if !strs(&o["bodyParts"]).is_empty() {
+            c.insert("parts".into(), json!(strs(&o["bodyParts"])));
+        }
+        if o["distance"]["value"].as_f64().is_some_and(|d| d > 0.0) {
+            c.insert("distance".into(), json!([o["distance"]["compareMethod"], o["distance"]["value"]]));
+        }
+        let weapons: Vec<Value> = arr(&o["usingWeapon"]).cloned().collect();
+        if !weapons.is_empty() {
+            weapons.iter().for_each(&mut *note);
+            c.insert("weapons".into(), json!(weapons));
+        }
+        let mods: Vec<Value> = arr(&o["usingWeaponMods"]).flat_map(|set| arr(set).cloned().collect::<Vec<_>>()).collect();
+        if !mods.is_empty() {
+            mods.iter().for_each(&mut *note);
+            c.insert("mods".into(), json!(mods));
+        }
+        let gear = |k: &str| -> Vec<String> {
+            arr(&o[k]).map(|set| arr(set).filter_map(|i| i["name"].as_str()).collect::<Vec<_>>().join(" + ")).filter(|s| !s.is_empty()).collect()
+        };
+        if !gear("wearing").is_empty() {
+            c.insert("wearing".into(), json!(gear("wearing")));
+        }
+        if !gear("notWearing").is_empty() {
+            c.insert("notWearing".into(), json!(gear("notWearing")));
+        }
+        let (from, until) = (o["timeFromHour"].as_i64().unwrap_or(0), o["timeUntilHour"].as_i64().unwrap_or(0));
+        if from != 0 || until != 0 {
+            c.insert("hours".into(), json!([from, until]));
+        }
+        if o["type"] == "extract" {
+            let st = strs(&o["exitStatus"]);
+            if !st.is_empty() {
+                c.insert("exitStatus".into(), json!(st));
+            }
+            if let Some(n) = o["exitName"].as_str() {
+                c.insert("exitName".into(), json!(self.ts(n)));
+            }
+        }
+        let keys: Vec<Value> = arr(&o["requiredKeys"]).flat_map(|set| arr(set).cloned().collect::<Vec<_>>()).collect();
+        if !keys.is_empty() {
+            keys.iter().for_each(&mut *note);
+            c.insert("keys".into(), json!(keys));
+        }
+        let effects = |k: &str| -> Vec<String> { strs(&o[k]["effects"]) };
+        for (k, name) in [("healthEffect", "you"), ("playerHealthEffect", "you"), ("enemyHealthEffect", "enemy")] {
+            if !effects(k).is_empty() {
+                c.insert(format!("effects_{name}"), json!(effects(k)));
+            }
+        }
+        if !strs(&o["effects"]).is_empty() && o["type"] != "shoot" {
+            c.insert("effects_you".into(), json!(strs(&o["effects"])));
+        }
+        if let Some(s) = o["skill"].as_str().or_else(|| o["skill"]["name"].as_str()) {
+            c.insert("skill".into(), json!([self.ts(s), o["level"]]));
+        }
+        if o["type"] == "traderLevel" || o["type"] == "traderStanding" {
+            c.insert("trader".into(), json!([o["trader"], o["level"].as_f64().or(o["value"].as_f64())]));
+        }
+        if o["type"] == "taskStatus" {
+            c.insert("task".into(), json!([o["task"], o["status"]]));
+        }
+        if o["dogTagLevel"].as_i64().is_some_and(|l| l > 0) {
+            c.insert("dogTag".into(), o["dogTagLevel"].clone());
+        }
+        let (lo, hi) = (o["minDurability"].as_f64().unwrap_or(0.0), o["maxDurability"].as_f64().unwrap_or(100.0));
+        if lo > 0.0 || hi < 100.0 {
+            c.insert("durability".into(), json!([lo, hi]));
+        }
+        if o["item"].is_string() {
+            note(&o["item"]);
+            c.insert("item".into(), o["item"].clone());
+        }
+        Value::Object(c)
+    }
+
     /// What an item sells for: the flea's 24 h average, else its last low, else its base value.
     fn price(&self, id: &str) -> Option<i64> {
         let i = self.items.get(id)?;
@@ -314,7 +410,9 @@ impl Data {
                         items.iter().for_each(&mut note);
                         note(&o["questItem"]);
                         note(&o["markerItem"]);
+                        let cond = self.conditions(o, &mut note);
                         json!({
+                            "cond": cond,
                             "id": o["id"], "type": o["type"], "text": self.t(&o["description"]), "optional": o["optional"],
                             "count": o["count"], "maps": o["maps"], "placed": placed, "items": items, "fir": o["foundInRaid"],
                             "questItem": o["questItem"], "markerItem": o["markerItem"],
@@ -329,7 +427,17 @@ impl Data {
                         json!({ "map": k["map"], "keys": k["keys"] })
                     })
                     .collect();
+                let start: Vec<Value> = arr(&t["startRewards"]["items"])
+                    .map(|r| {
+                        note(&r["item"]);
+                        json!([r["item"], r["count"]])
+                    })
+                    .collect();
+                let fail: Vec<Value> = arr(&t["failConditions"])
+                    .map(|o| json!({ "type": o["type"], "text": self.t(&o["description"]), "task": o["task"], "status": o["status"] }))
+                    .collect();
                 json!({
+                    "start": start, "fail": fail, "delay": t["availableDelaySecondsMin"],
                     "id": id, "name": self.t(&t["name"]), "trader": t["trader"], "minLevel": t["minPlayerLevel"],
                     "kappa": t["kappaRequired"], "lightkeeper": t["lightkeeperRequired"], "wiki": t["wikiLink"],
                     "map": t["map"], "requires": self.requires.get(id), "taskRequirements": t["taskRequirements"],
@@ -477,10 +585,19 @@ impl Data {
         let m = self.maps.get(map_id)?;
         let mut items: HashSet<String> = HashSet::new();
 
+        // a switch the data ties to most of a map's extracts is a data slip, not a requirement
+        let mut shared: HashMap<&str, usize> = HashMap::new();
+        for e in arr(&m["extracts"]) {
+            for sid in arr(&e["switches"]).filter_map(|s| s.as_str()) {
+                *shared.entry(sid).or_default() += 1;
+            }
+        }
+        let n_ex = arr(&m["extracts"]).count();
         let extracts: Vec<Value> = arr(&m["extracts"])
             .map(|e| {
                 let switches: Vec<String> = arr(&e["switches"])
                     .filter_map(|s| s.as_str())
+                    .filter(|sid| n_ex < 4 || shared.get(sid).is_some_and(|c| c * 2 <= n_ex))
                     .filter_map(|sid| arr(&m["switches"]).find(|w| w["id"] == sid))
                     .map(|w| pretty_or(self, &w["name"]))
                     .collect();
@@ -545,7 +662,16 @@ impl Data {
                 let spots: Vec<Value> = arr(&b["spawnLocations"])
                     .map(|s| json!({ "name": self.t(&s["name"]), "chance": s["chance"], "ps": arr(&s["positions"]).map(p3).collect::<Vec<_>>() }))
                     .collect();
-                json!({ "name": name, "chance": b["spawnChance"], "spots": spots })
+                let escorts: Vec<Value> = arr(&b["escorts"])
+                    .map(|e| {
+                        let counts: Vec<i64> = arr(&e["amount"]).filter_map(|a| a["count"].as_i64()).collect();
+                        json!([self.mob_name(e["mob"].as_str().unwrap_or_default()), counts.iter().min(), counts.iter().max()])
+                    })
+                    .collect();
+                json!({
+                    "name": name, "chance": b["spawnChance"], "spots": spots, "escorts": escorts,
+                    "portrait": self.mobs.get(mob).map(|x| x["imagePortraitLink"].clone()), "time": b["spawnTime"], "trigger": b["spawnTrigger"],
+                })
             })
             .collect();
 
@@ -591,7 +717,24 @@ impl Data {
                 (id.clone(), json!([n, s, self.price(&id)]))
             })
             .collect();
+        let btr: Vec<Value> = arr(&m["btrStops"])
+            .map(|s| json!({ "name": self.t(&s["name"]), "p": [round2(s["x"].as_f64().unwrap_or(0.0)), round2(s["y"].as_f64().unwrap_or(0.0)), round2(s["z"].as_f64().unwrap_or(0.0))] }))
+            .collect();
+        let info = json!({
+            "description": self.t(&m["description"]), "players": m["players"], "duration": m["raidDuration"],
+            "minLevel": m["minPlayerLevel"], "maxLevel": m["maxPlayerLevel"], "accessKeys": m["accessKeys"], "wiki": m["wiki"],
+            "enemies": arr(&m["enemies"]).filter_map(|e| e.as_str()).map(|e| self.mob_name(e)).collect::<Vec<_>>(),
+        });
+        let names: Map<String, Value> = {
+            let mut names = names;
+            for k in arr(&m["accessKeys"]).filter_map(|k| k.as_str()) {
+                let (n, s) = self.item_name(k);
+                names.insert(k.to_string(), json!([n, s, self.price(k)]));
+            }
+            names
+        };
         Some(json!({
+            "info": info, "btr": btr,
             "id": map_id, "name": self.t(&m["name"]), "key": self.def_for.get(m["normalizedName"].as_str().unwrap_or_default()),
             "extracts": extracts, "transits": transits, "locks": locks, "containers": containers, "loose": loose,
             "switches": switches, "hazards": hazards, "weapons": weapons, "spawns": spawns, "bosses": bosses,

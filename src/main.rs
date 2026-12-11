@@ -285,6 +285,46 @@ fn build_webview(
         .expect("webview")
 }
 
+/// Whether the game's window is the one in front: then we never take focus from it.
+#[cfg(windows)]
+fn game_in_front() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
+        if pid == 0 {
+            return false;
+        }
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        ok && String::from_utf16_lossy(&buf[..len as usize]).to_lowercase().contains("escapefromtarkov")
+    }
+}
+
+/// Shows the window; over the game it comes up behind-the-scenes on its monitor without focus.
+fn show(window: &tao::window::Window, focus: bool) {
+    #[cfg(windows)]
+    if game_in_front() {
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOWNOACTIVATE};
+        unsafe { ShowWindow(window.hwnd() as _, SW_SHOWNOACTIVATE) };
+        return;
+    }
+    window.set_visible(true);
+    window.set_minimized(false);
+    if focus {
+        window.set_focus();
+    }
+}
+
 /// A build under target\ is a test copy, not the installed app.
 fn is_dev() -> bool {
     std::env::current_exe().is_ok_and(|e| e.components().any(|c| c.as_os_str() == "target"))
@@ -498,9 +538,7 @@ fn main() {
             Event::UserEvent(UserEvent::Fix(fix)) => take_fix(&mut live, fix),
             Event::UserEvent(UserEvent::Show) => {
                 hidden = false;
-                window.set_visible(true);
-                window.set_minimized(false);
-                window.set_focus();
+                show(&window, true);
             }
             Event::UserEvent(UserEvent::Logs(batch)) => {
                 let mode = batch.mode.clone();
@@ -508,7 +546,7 @@ fn main() {
                 if batch.opened && hidden {
                     // the game just started
                     hidden = false;
-                    window.set_visible(true);
+                    show(&window, false);
                 }
                 for e in &batch.events {
                     let fresh = journey_for(&mut live, &mode).note(e).is_some();

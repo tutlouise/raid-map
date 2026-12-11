@@ -37,6 +37,7 @@ const GLYPH = {
     overlay: svg('<rect x="3" y="4" width="18" height="16" rx="2"/><rect x="12" y="7" width="6" height="6" rx="1" fill="currentColor"/>'),
     gear: svg('<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>'),
     check: svg('<path d="M5 12l5 5 9-10"/>'),
+    bus: svg('<rect x="4" y="5" width="16" height="11" rx="2"/><path d="M4 11h16"/><circle cx="8" cy="18.5" r="1.6" fill="currentColor"/><circle cx="16" cy="18.5" r="1.6" fill="currentColor"/>'),
 };
 const OBJ_GLYPH = {
     visit: "flag", mark: "target", plantItem: "box", plantQuestItem: "box", questItem: "search", findQuestItem: "search",
@@ -54,6 +55,7 @@ const LAYERS = [
     ["locks", "Locked doors", "var(--red)"],
     ["switches", "Switches", "var(--blue)"],
     ["bosses", "Bosses", "var(--red)"],
+    ["btr", "BTR stops", "var(--yellow)"],
     ["hazards", "Hazards", "var(--maroon)"],
     ["weapons", "Mounted guns", "var(--maroon)"],
     ["loose", "Loose loot", "var(--pink)"],
@@ -73,7 +75,7 @@ const HOTKEY_NAMES = { overlay: "Overlay", lock: "Move overlay", zoomIn: "Zoom i
 const DEFAULT_PREFS = {
     layers: {
         quests: true, questItems: true, pins: true, extPmc: true, extScav: false, extShared: true, transits: true, locks: true,
-        switches: true, bosses: true, hazards: true, weapons: false, loose: false, containers: false, spawns: false, labels: true,
+        switches: true, bosses: true, btr: true, hazards: true, weapons: false, loose: false, containers: false, spawns: false, labels: true,
     },
     questFilter: "active", traders: [], style: "svg", panel: true, follow: true, autoMap: true, hideDone: true, tab: "quests", lastMap: null,
     level: null, faction: "Auto", lang: "en", autoTarget: true, lootMin: 0, containerTypes: [], spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
@@ -664,10 +666,15 @@ function drawStatic() {
     for (const b of d.bosses) {
         for (const spot of b.spots) {
             for (const p of spot.ps) {
-                const pop = `<div class="pop"><h4>${esc(b.name)}</h4><div class="sub">${Math.round((b.chance || 0) * 100)}% spawn · ${esc(spot.name)} ${Math.round((spot.chance || 0) * 100)}%</div></div>`;
+                const pop = `<div class="pop"><div class="key">${b.portrait ? `<img src="${esc(b.portrait)}" alt="">` : ""}<div><h4>${esc(b.name)}</h4><div class="sub">${Math.round((b.chance || 0) * 100)}% spawn · ${esc(spot.name)} ${Math.round(
+                    (spot.chance || 0) * 100,
+                )}%</div></div></div>${escortText(b) ? `<div>${esc(escortText(b))}</div>` : ""}${b.time > 0 ? `<div>Spawns after ${Math.round(b.time / 60)} min</div>` : ""}</div>`;
                 addMarker(G.bosses, p, "boss", "skull", 20, pop);
             }
         }
+    }
+    for (const s of d.btr || []) {
+        addMarker(G.btr, s.p, "btr", "bus", 20, () => targetable(`<div class="pop"><h4>${esc(s.name)}</h4><div class="sub">BTR stop</div></div>`, { p: s.p, label: s.name }));
     }
     for (const s of d.spawns) {
         if (!(s.sides || []).some((x) => x === "pmc" || x === "all") || !(s.cats || []).includes("player")) continue;
@@ -862,7 +869,8 @@ function targetInfo() {
     const bear = Geo.bearing(f.p, t.p);
     // with a heading the arrow is relative to where you face; without one it points on the map
     const rot = f.yaw === null || f.yaw === undefined ? (S.def && t.map === S.mapId ? Geo.rotationFor(S.def, bear) : null) : Geo.relative(bear, f.yaw);
-    return { t, d, dy: t.p[1] - f.p[1], rot };
+    const screen = S.def && t.map === S.mapId ? Geo.rotationFor(S.def, bear) : null;
+    return { t, d, dy: t.p[1] - f.p[1], rot, screen };
 }
 
 function targetHtml(info) {
@@ -870,7 +878,8 @@ function targetHtml(info) {
     const { t, d, dy, rot } = info;
     const arrow = rot === null || rot === undefined ? "" : `<span class="arr" style="transform:rotate(${rot}deg)">${GLYPH.arrow}</span>`;
     const h = dy !== undefined && Math.abs(dy) >= 3 ? ` ${dy > 0 ? "▲" : "▼"}${Math.round(Math.abs(dy))}` : "";
-    const dist = d === null ? "" : `<b>${Math.round(d)} m${h}</b>`;
+    const card = info.screen !== undefined && info.screen !== null ? ` ${["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(info.screen / 45) % 8]}` : "";
+    const dist = d === null ? "" : `<b>${Math.round(d)} m${card}${h}</b>`;
     return `${arrow}${dist}<span class="tl">${esc(t.label || "")}</span>`;
 }
 
@@ -1118,6 +1127,40 @@ function renderQuests() {
         .join("");
 }
 
+const cmp = { ">=": "≥", "<=": "≤", ">": ">", "<": "<", "=": "=" };
+const hour = (h) => `${String(h).padStart(2, "0")}:00`;
+
+// The conditions of an objective as short facts: who, where, with what, wearing what, when.
+function condHtml(o) {
+    const c = o.cond || {};
+    const out = [];
+    const names = (ids, n = 2) => {
+        const list = ids.map((id) => itemShort(id) || itemName(id));
+        return list.slice(0, n).join(", ") + (list.length > n ? ` +${list.length - n}` : "");
+    };
+    if (c.targets) out.push(c.targets.join(" or "));
+    if (c.parts) out.push(c.parts.join(", "));
+    if (c.distance) out.push(`${cmp[c.distance[0]] || ""} ${c.distance[1]} m`);
+    if (c.weapons) out.push(`With ${names(c.weapons)}`);
+    if (c.mods) out.push(`Mods ${names(c.mods)}`);
+    if (c.wearing) out.push(`Wearing ${c.wearing.slice(0, 2).join(" or ")}${c.wearing.length > 2 ? ` +${c.wearing.length - 2}` : ""}`);
+    if (c.notWearing) out.push(`Not wearing ${c.notWearing.slice(0, 2).join(", ")}${c.notWearing.length > 2 ? ` +${c.notWearing.length - 2}` : ""}`);
+    if (c.hours) out.push(`${hour(c.hours[0])}–${hour(c.hours[1])}`);
+    if (c.exitStatus) out.push(c.exitStatus.join(" or "));
+    if (c.exitName) out.push(`Via ${c.exitName}`);
+    if (c.effects_you) out.push(`While ${c.effects_you.join(", ")}`);
+    if (c.effects_enemy) out.push(`Enemy ${c.effects_enemy.join(", ")}`);
+    if (c.skill) out.push(`${c.skill[0]} ${c.skill[1]}`);
+    if (c.trader) out.push(`${(S.overview.traders[c.trader[0]] || {}).name || ""} ${c.trader[1] < 1 ? c.trader[1] : "LL" + c.trader[1]}`);
+    if (c.task) out.push(`${(S.taskById[c.task[0]] || {}).name || "Quest"} ${(c.task[1] || []).join("/")}`);
+    if (c.dogTag) out.push(`Dogtag ${c.dogTag}+`);
+    if (c.durability) out.push(`Durability ${c.durability[0]}–${c.durability[1]}%`);
+    if (c.item) out.push(itemName(c.item));
+    const keys = (c.keys || []).map((id) => `<img class="oi" src="${itemIcon(id)}" alt="" data-item="${id}">`).join("");
+    if (!out.length && !keys) return "";
+    return `<div class="cond">${keys}${out.map((x) => `<span>${esc(x)}</span>`).join("")}</div>`;
+}
+
 function objRow(t, o, active) {
     const mk = nearestMark(t.id, o.id);
     const ticked = !!S.st.objs[o.id];
@@ -1133,7 +1176,7 @@ function objRow(t, o, active) {
     const counter = active && n > 1 && !ticked ? `<button class="count" data-count="${o.id}" data-max="${n}">${S.st.prog[o.id] || 0}/${n}</button>` : "";
     return `<div class="obj ${mk ? "here" : away ? "away" : ""} ${ticked ? "ticked" : ""}">${tick}${items}<span class="t">${esc(o.text)}${o.fir ? ' <span class="fir">FIR</span>' : ""}${
         o.optional ? ' <span class="opt">optional</span>' : ""
-    }</span>${counter}${go}</div>`;
+    }${condHtml(o)}</span>${counter}${go}</div>`;
 }
 
 function questCard(t, onMap) {
@@ -1170,6 +1213,24 @@ function levelClass(t) {
 
 function questDetail(t) {
     const out = [];
+    if (t.image) out.push(`<img class="qimg" src="${esc(t.image)}" alt="" loading="lazy">`);
+    if ((t.start || []).length) {
+        out.push(`<div class="dh">You get at the start</div><div class="chips">${t.start
+            .map(([id, n]) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${n > 1 ? n.toLocaleString() + " " : ""}${esc(itemShort(id))}</button>`)
+            .join("")}</div>`);
+    }
+    if ((t.fail || []).length) {
+        out.push(
+            `<div class="dh">Fails if</div>` +
+                t.fail
+                    .map((f) => {
+                        const q = f.task && S.taskById[f.task];
+                        return `<div class="dl warn">${q ? `<button class="link" data-quest="${q.id}">${esc(q.name)}</button> is ${esc((f.status || []).join("/"))}` : esc(f.text)}</div>`;
+                    })
+                    .join(""),
+        );
+    }
+    if (t.delay > 0) out.push(`<div class="dl">Opens ${t.delay >= 3600 ? Math.round(t.delay / 3600) + " h" : Math.round(t.delay / 60) + " min"} after the quests before it</div>`);
     const req = (t.requires || []).map((id) => S.taskById[id]).filter(Boolean);
     if (req.length) {
         out.push(`<div class="dh">Needs</div><div class="links">${req.map((r) => `<button data-quest="${r.id}" class="${taskState(r.id) || ""}">${esc(r.name)}</button>`).join("")}</div>`);
@@ -1380,6 +1441,7 @@ function renderLayers() {
         style.innerHTML = `<button data-style="svg" class="${S.prefs.style !== "tile" ? "on" : ""}">Drawn</button><button data-style="tile" class="${S.prefs.style === "tile" ? "on" : ""}">Satellite</button>`;
     } else style.style.display = "none";
     renderClearedCount();
+    renderMapInfo();
     renderBosses();
     renderKeys();
     renderExtracts();
@@ -1444,12 +1506,38 @@ function renderKeys() {
         : "";
 }
 
+function escortText(b) {
+    return (b.escorts || []).map(([n, lo, hi]) => `${lo === hi ? lo : `${lo}–${hi}`}× ${n}`).join(", ");
+}
+
 function renderBosses() {
     const box = $("#bossList");
     const bosses = (S.data && S.data.bosses) || [];
     box.innerHTML = bosses.length
-        ? `<div class="dh">Bosses</div>` + bosses.map((b) => `<div class="boss-row"><span>${esc(b.name)}</span><b>${Math.round((b.chance || 0) * 100)}%</b></div>`).join("")
+        ? `<div class="dh">Bosses</div>` +
+          bosses
+              .map(
+                  (b) => `<div class="boss"><img src="${esc(b.portrait || "")}" alt=""><div class="nn"><span>${esc(b.name)}</span><small>${esc(escortText(b) || "Alone")}${
+                      b.time > 0 ? ` · after ${Math.round(b.time / 60)} min` : ""
+                  }</small></div><b>${Math.round((b.chance || 0) * 100)}%</b></div>`,
+              )
+              .join("")
         : "";
+}
+
+function renderMapInfo() {
+    const box = $("#mapInfo");
+    const i = S.data && S.data.info;
+    if (!i) return (box.innerHTML = "");
+    const facts = [
+        i.players ? `${i.players} players` : "",
+        i.duration ? `${i.duration} min` : "",
+        i.minLevel > 0 || (i.maxLevel && i.maxLevel < 79) ? `Level ${i.minLevel || 1}–${i.maxLevel}` : "",
+    ].filter(Boolean);
+    const keys = (i.accessKeys || []).map((id) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${esc(itemShort(id) || itemName(id))}</button>`).join("");
+    box.innerHTML = `<div class="mapcard"><div class="top"><b>${esc(S.data.name)}</b><small>${esc(facts.join(" · "))}</small></div>${
+        keys ? `<div class="dl">Needs to enter</div><div class="chips">${keys}</div>` : ""
+    }${i.description ? `<p class="desc">${esc(i.description)}</p>` : ""}</div>`;
 }
 
 function toggleLayer(k, on) {
@@ -2034,6 +2122,12 @@ function wire() {
     });
     $("#panel").addEventListener("focusin", (e) => e.target.matches("[data-havein]") && e.target.select());
     $("#modal").addEventListener("click", (e) => e.target.id === "modal" && $("#modal").classList.add("hidden"));
+    $("#mapInfo").addEventListener("click", (e) => {
+        const d = e.target.closest(".desc");
+        if (d) return d.classList.toggle("open");
+        const it = e.target.closest("[data-item]");
+        if (it) openItem(it.dataset.item);
+    });
     $("#layerList").addEventListener("change", (e) => {
         const row = e.target.closest(".layer");
         if (row) toggleLayer(row.dataset.k, e.target.checked);

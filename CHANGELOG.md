@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.11.0 (2026-12-12)
+
+- Quest counts come from the game. The game writes kill and item counts nowhere on this PC (its
+  logs carry only a quest's start and finish), so the "0/15" counters only moved by hand and
+  showed 0/15 after 14 kills. Now a left click in the game's menus (never in a raid) reads the
+  screen half a second later; on the Tasks screen each objective's "14/15" is matched to its
+  quest by the objective's text and total, and the app's count and tick follow it. One read of
+  a 1440p screen takes ~170 ms, at most one every 1.5 s. Settings > Quest counts from the
+  Tasks screen turns it off.
+
 ## 0.10.0 (2026-12-12)
 
 - Price check knows every item and finds the one you clicked. It matched only quest, hideout and

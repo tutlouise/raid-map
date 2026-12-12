@@ -115,6 +115,7 @@ window.RM = {
             case "ui": return onUiPush(d);
             case "toast": return toast(d);
             case "price": return onPriceRead(d);
+            case "progress": return onProgressRead(d);
         }
     },
 };
@@ -145,6 +146,7 @@ function onInit(d) {
         $("#overlayAuto").checked = d.overlayAuto === true;
         $("#autostart").checked = d.autostart !== false;
         $("#priceCheck").checked = d.priceCheck !== false;
+        $("#questRead").checked = d.questRead !== false;
     }
     applyPrefsToUI();
     onOverlay(S.overlay);
@@ -1222,6 +1224,30 @@ function questPopup(t, o, q) {
         S.map.closePopup();
     });
     return div;
+}
+
+// Counts read off the game's Tasks screen: [[objective id, done]]. Only a running quest's
+// objective takes one; a full count ticks it.
+function onProgressRead(list) {
+    if (OVERLAY || !S.overview || !Array.isArray(list)) return;
+    const names = [];
+    for (const [id, n] of list) {
+        const t = S.overview.tasks.find((x) => S.quests.states[x.id] === "active" && x.objectives.some((o) => o.id === id));
+        const o = t && t.objectives.find((x) => x.id === id);
+        if (!o || !(o.count > 1)) continue;
+        const was = S.st.prog[id] || 0;
+        const done = n >= o.count;
+        if (was === n && !!S.st.objs[id] === done) continue;
+        if (n > 0) S.st.prog[id] = n;
+        else delete S.st.prog[id];
+        if (done) S.st.objs[id] = 1;
+        else delete S.st.objs[id];
+        names.push(`${t.name} ${n}/${o.count}`);
+    }
+    if (!names.length) return;
+    saveState();
+    refreshQuestViews();
+    toast(names.join(" · "));
 }
 
 // Click counts one up, right-click one down; the last one ticks the objective.
@@ -2517,6 +2543,7 @@ function wire() {
     $("#overlayAuto").addEventListener("change", (e) => send({ cmd: "overlayAuto", on: e.target.checked }));
     $("#autostart").addEventListener("change", (e) => send({ cmd: "autostart", on: e.target.checked }));
     $("#priceCheck").addEventListener("change", (e) => send({ cmd: "priceCheck", on: e.target.checked }));
+    $("#questRead").addEventListener("change", (e) => send({ cmd: "questRead", on: e.target.checked }));
     $("#priceCard").addEventListener("click", (e) => {
         const box = $("#priceCard");
         if (e.target.closest("[data-close]")) return box.classList.add("hidden");

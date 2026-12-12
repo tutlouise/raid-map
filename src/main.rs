@@ -9,6 +9,7 @@ mod logs;
 mod pricecheck;
 mod progress;
 mod screens;
+mod taskread;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -49,6 +50,8 @@ struct Settings {
     autostart: Option<bool>,
     /// Right-click an item in the game to see its price.
     price_check: Option<bool>,
+    /// read quest counts off the game's Tasks screen
+    quest_read: Option<bool>,
 }
 
 fn config_dir() -> PathBuf {
@@ -86,6 +89,8 @@ enum UserEvent {
     Quit,
     /// Text read around the pointer at a right-click in the game.
     Price(Value),
+    /// Quest counts read off the game's Tasks screen: [[objective id, done so far]].
+    Progress(Value),
     Logs(logs::Batch),
     Ipc(Who, String),
     Hotkey(u32),
@@ -512,6 +517,17 @@ fn main() {
     // raid-map --read-screen X Y: what the price check reads there, the item it finds, how long
     // each took. raid-map --read-file F: the item a saved read (pricecheck-last.json) finds.
     let args: Vec<String> = std::env::args().collect();
+    // raid-map --read-tasks X Y: the quest counts the whole monitor at (X, Y) shows
+    if let Some(i) = args.iter().position(|a| a == "--read-tasks") {
+        let n = |k: usize| args.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(0);
+        let t = std::time::Instant::now();
+        let lines = pricecheck::read_monitor(n(1), n(2));
+        let read_ms = t.elapsed().as_millis();
+        let store = data::Store::new(cache_dir());
+        let found = store.get("regular", "en", false).map(|d| taskread::progress(&lines, d.counted())).unwrap_or_default();
+        println!("{}", json!({ "read_ms": read_ms, "found": found, "lines": lines.iter().map(|l| &l.text).collect::<Vec<_>>() }));
+        return;
+    }
     let read_screen = args.iter().position(|a| a == "--read-screen");
     let read_file = args.iter().position(|a| a == "--read-file");
     if read_screen.is_some() || read_file.is_some() {
@@ -670,6 +686,20 @@ fn main() {
             let _ = std::fs::write(cache_dir().join("pricecheck-last.json"), serde_json::to_vec(&json!({ "lines": lines, "cell": cell })).unwrap_or_default());
         });
     }
+    // quest progress off the Tasks screen, at a left click in the game's menus
+    let quest_read_on = Arc::new(std::sync::atomic::AtomicBool::new(settings.quest_read.unwrap_or(true)));
+    let in_raid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let p = proxy.clone();
+        let st = store.clone();
+        pricecheck::start_tasks(quest_read_on.clone(), in_raid.clone(), move |lines| {
+            let found = st.last().map(|d| taskread::progress(&lines, d.counted())).unwrap_or_default();
+            if !found.is_empty() {
+                let _ = p.send_event(UserEvent::Progress(json!(found)));
+            }
+            let _ = std::fs::write(cache_dir().join("questread-last.json"), serde_json::to_vec(&json!({ "lines": lines, "found": found })).unwrap_or_default());
+        });
+    }
     let hp = proxy.clone();
     GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
         if e.state() == HotKeyState::Pressed {
@@ -738,6 +768,7 @@ fn main() {
         match event {
             Event::UserEvent(UserEvent::Fix(fix)) => take_fix(&mut live, fix),
             Event::UserEvent(UserEvent::Price(v)) => push(&webview, "price", &v),
+            Event::UserEvent(UserEvent::Progress(v)) => push(&webview, "progress", &v),
             Event::UserEvent(UserEvent::Quit) => {
                 settings.save();
                 *control_flow = ControlFlow::Exit;
@@ -816,6 +847,9 @@ fn main() {
                         logs::LogEvent::Mode { .. } => {}
                     }
                 }
+                // no screen reading while a raid loads or runs
+                let st = live.raid["state"].as_str().unwrap_or_default();
+                in_raid.store(st == "raid" || st == "loading", std::sync::atomic::Ordering::Relaxed);
                 if live.replayed {
                     to_all("raid", &live.raid);
                 }
@@ -873,6 +907,7 @@ fn main() {
                             "overlayAuto": settings.overlay_auto.unwrap_or(false),
                             "autostart": settings.autostart.unwrap_or(true),
                             "priceCheck": settings.price_check.unwrap_or(true),
+                            "questRead": settings.quest_read.unwrap_or(true),
                         });
                         push(target, "init", &state);
                         let (s2, p, lang) = (store.clone(), proxy.clone(), live.lang.clone());
@@ -939,6 +974,12 @@ fn main() {
                     "quit" => {
                         settings.save();
                         *control_flow = ControlFlow::Exit;
+                    }
+                    "questRead" if who == Who::Main => {
+                        let on = msg["on"].as_bool().unwrap_or(true);
+                        quest_read_on.store(on, std::sync::atomic::Ordering::Relaxed);
+                        settings.quest_read = Some(on);
+                        settings.save();
                     }
                     "priceCheck" if who == Who::Main => {
                         let on = msg["on"].as_bool().unwrap_or(true);

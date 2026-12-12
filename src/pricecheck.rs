@@ -27,6 +27,7 @@ pub struct Line {
 }
 
 static CLICKS: OnceLock<SyncSender<(i32, i32)>> = OnceLock::new();
+static LEFT_CLICKS: OnceLock<SyncSender<(i32, i32)>> = OnceLock::new();
 
 /// The area read around the pointer, in inventory cells: the clicked item's short name sits in
 /// its top-right corner (up to 6 cells right and 4.5 up for a long gun), its full name pops up
@@ -82,6 +83,65 @@ pub fn start(enabled: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>, f32) + Send +
     });
 }
 
+/// Quest progress: a left click in the game's menus (never in a raid) reads the whole screen a
+/// moment later, once the click has changed it, at most every 1.5 s. `on_read` gets the lines:
+/// the Tasks screen shows each objective's count ("14/15"), which the game writes nowhere else.
+pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>) + Send + 'static) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::{Duration, Instant};
+    let (tx, rx) = sync_channel::<(i32, i32)>(1);
+    if LEFT_CLICKS.set(tx).is_err() {
+        return;
+    }
+    std::thread::spawn(move || {
+        // SAFETY: COM for this thread, for the recognizer.
+        unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0) };
+        let engine = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().ok();
+        let mut last = Instant::now() - Duration::from_secs(10);
+        while let Ok(mut at) = rx.recv() {
+            // the screen settles: wait until clicks stop for 0.5 s
+            loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(p) => at = p,
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+            }
+            if last.elapsed() < Duration::from_millis(1500)
+                || !enabled.load(Ordering::Relaxed)
+                || in_raid.load(Ordering::Relaxed)
+                || !crate::game_in_front()
+                || !pointer_showing()
+            {
+                continue;
+            }
+            last = Instant::now();
+            let Some(eng) = engine.as_ref() else { continue };
+            let Some((ml, mt, mr, mb)) = monitor_at(at.0, at.1) else { continue };
+            let (w, h) = (mr - ml, mb - mt);
+            let Some(px) = grab(ml, mt, w, h) else { continue };
+            if let Ok(lines) = read_scaled(eng, &px, w, h, 0, 0, 1) {
+                if !lines.is_empty() {
+                    on_read(lines);
+                }
+            }
+        }
+    });
+}
+
+/// Reads a whole monitor once, as the quest progress read does: for checking it.
+pub fn read_monitor(x: i32, y: i32) -> Vec<Line> {
+    // SAFETY: COM for this thread; screen pixels as the app (tao) sees them.
+    unsafe {
+        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0);
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let Some((ml, mt, mr, mb)) = monitor_at(x, y) else { return Vec::new() };
+    let (w, h) = (mr - ml, mb - mt);
+    let (Some(px), Ok(eng)) = (grab(ml, mt, w, h), windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages()) else { return Vec::new() };
+    read_scaled(&eng, &px, w, h, 0, 0, 1).unwrap_or_default()
+}
+
 /// Reads the screen around (x, y) once and returns what it read and the cell size: for checking
 /// the reader.
 pub fn read_at(x: i32, y: i32) -> (Vec<Line>, f32) {
@@ -97,11 +157,12 @@ pub fn read_at(x: i32, y: i32) -> (Vec<Line>, f32) {
 
 /// The hook only notes where a right button went down and passes the click on at once.
 unsafe extern "system" fn on_mouse(code: i32, w: usize, l: isize) -> isize {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, MSLLHOOKSTRUCT, WM_RBUTTONDOWN};
-    if code >= 0 && w == WM_RBUTTONDOWN as usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, MSLLHOOKSTRUCT, WM_LBUTTONUP, WM_RBUTTONDOWN};
+    if code >= 0 && (w == WM_RBUTTONDOWN as usize || w == WM_LBUTTONUP as usize) {
         // SAFETY: for mouse messages l points at an MSLLHOOKSTRUCT.
         let m = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
-        if let Some(tx) = CLICKS.get() {
+        let to = if w == WM_RBUTTONDOWN as usize { CLICKS.get() } else { LEFT_CLICKS.get() };
+        if let Some(tx) = to {
             let _ = tx.try_send((m.pt.x, m.pt.y));
         }
     }
@@ -117,15 +178,11 @@ fn pointer_showing() -> bool {
     unsafe { GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING != 0 }
 }
 
-/// The screen around (x, y) on its monitor: BGRA pixels, its left and top, width and height,
-/// and the inventory cell size there.
-fn capture(x: i32, y: i32) -> Option<(Vec<u8>, i32, i32, i32, i32, f32)> {
+/// The monitor (x, y) is on: left, top, right, bottom.
+fn monitor_at(x: i32, y: i32) -> Option<(i32, i32, i32, i32)> {
     use windows_sys::Win32::Foundation::POINT;
-    use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject,
-        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
-    };
-    // SAFETY: GDI objects made here are released before returning; the buffer fits w*h*4.
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    // SAFETY: a MONITORINFO with its size set.
     unsafe {
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
@@ -133,15 +190,34 @@ fn capture(x: i32, y: i32) -> Option<(Vec<u8>, i32, i32, i32, i32, f32)> {
             return None;
         }
         let m = mi.rcMonitor;
-        let cell = cell_px(m.bottom - m.top);
-        let span = |cells: f32| (cells * cell).round() as i32;
-        let left = (x - span(LEFT)).max(m.left);
-        let top = (y - span(UP)).max(m.top);
-        let w = ((x + span(RIGHT)).min(m.right) - left).max(0);
-        let h = ((y + span(DOWN)).min(m.bottom) - top).max(0);
-        if w < 16 || h < 16 {
-            return None;
-        }
+        Some((m.left, m.top, m.right, m.bottom))
+    }
+}
+
+/// The screen around (x, y) on its monitor: BGRA pixels, its left and top, width and height,
+/// and the inventory cell size there.
+fn capture(x: i32, y: i32) -> Option<(Vec<u8>, i32, i32, i32, i32, f32)> {
+    let (ml, mt, mr, mb) = monitor_at(x, y)?;
+    let cell = cell_px(mb - mt);
+    let span = |cells: f32| (cells * cell).round() as i32;
+    let left = (x - span(LEFT)).max(ml);
+    let top = (y - span(UP)).max(mt);
+    let w = ((x + span(RIGHT)).min(mr) - left).max(0);
+    let h = ((y + span(DOWN)).min(mb) - top).max(0);
+    if w < 16 || h < 16 {
+        return None;
+    }
+    Some((grab(left, top, w, h)?, left, top, w, h, cell))
+}
+
+/// The screen's pixels in a rectangle, BGRA.
+fn grab(left: i32, top: i32, w: i32, h: i32) -> Option<Vec<u8>> {
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+    };
+    // SAFETY: GDI objects made here are released before returning; the buffer fits w*h*4.
+    unsafe {
         let screen = GetDC(std::ptr::null_mut());
         let dc = CreateCompatibleDC(screen);
         let bmp = CreateCompatibleBitmap(screen, w, h);
@@ -169,7 +245,7 @@ fn capture(x: i32, y: i32) -> Option<(Vec<u8>, i32, i32, i32, i32, f32)> {
         for a in px.iter_mut().skip(3).step_by(4) {
             *a = 255;
         }
-        Some((px, left, top, w, h, cell))
+        Some(px)
     }
 }
 
@@ -187,13 +263,18 @@ pub fn upscale2(px: &[u8], w: usize, h: usize) -> Vec<u8> {
 }
 
 fn read(engine: &windows::Media::Ocr::OcrEngine, px: &[u8], w: i32, h: i32, dx: i32, dy: i32) -> windows::core::Result<Vec<Line>> {
+    read_scaled(engine, &upscale2(px, w as usize, h as usize), w, h, dx, dy, 2)
+}
+
+/// Reads a picture `scale` times the size of the screen's `w` x `h`; boxes come back in screen
+/// pixels relative to (dx, dy).
+fn read_scaled(engine: &windows::Media::Ocr::OcrEngine, big: &[u8], w: i32, h: i32, dx: i32, dy: i32, scale: i32) -> windows::core::Result<Vec<Line>> {
     use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
     use windows::Storage::Streams::DataWriter;
-    let big = upscale2(px, w as usize, h as usize);
     let writer = DataWriter::new()?;
-    writer.WriteBytes(&big)?;
+    writer.WriteBytes(big)?;
     let buf = writer.DetachBuffer()?;
-    let bmp = SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Bgra8, w * 2, h * 2)?;
+    let bmp = SoftwareBitmap::CreateCopyFromBuffer(&buf, BitmapPixelFormat::Bgra8, w * scale, h * scale)?;
     let res = engine.RecognizeAsync(&bmp)?.join()?;
     let mut lines = Vec::new();
     for line in res.Lines()? {
@@ -202,10 +283,10 @@ fn read(engine: &windows::Media::Ocr::OcrEngine, px: &[u8], w: i32, h: i32, dx: 
             let r = word.BoundingRect()?;
             words.push(Word {
                 text: word.Text()?.to_string(),
-                x: (r.X / 2.0) as i32 + dx,
-                y: (r.Y / 2.0) as i32 + dy,
-                w: (r.Width / 2.0) as i32,
-                h: (r.Height / 2.0) as i32,
+                x: (r.X / scale as f32) as i32 + dx,
+                y: (r.Y / scale as f32) as i32 + dy,
+                w: (r.Width / scale as f32) as i32,
+                h: (r.Height / scale as f32) as i32,
             });
         }
         lines.push(Line { text: line.Text()?.to_string(), words });

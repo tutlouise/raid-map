@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.0 (2026-12-12)
+
+- Price check knows every item and finds the one you clicked. It matched only quest, hideout and
+  this map's items, and took any name within a wide area around the pointer, so it often showed a
+  neighbouring item or none. Now the name has to sit in the corner of an item, of that item's size,
+  that the pointer is inside (or in the box that pops up under the pointer); letters the game's
+  font makes look alike (0/O, 1/l) still match. A read it can't place shows nothing.
+- Price check is faster: the text reader starts with the app (the first check waited ~0.4 s for
+  it), the item is matched in the app and its card comes with the match, with no second lookup.
+- Quest cards list what a quest takes: what to hand in (how many, found in raid, or any of a few),
+  what only has to be found, what to bring into the raid, and its keys. Each opens the item.
+- The window keeps drawing while the game is in front: switches that stop the page pausing when
+  Windows counts it as covered.
+
 ## 0.9.1 (2026-12-11)
 
 - The top bar fits a narrow window (a portrait second monitor): the status chips shorten, the

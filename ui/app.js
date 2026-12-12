@@ -1377,6 +1377,18 @@ function objRow(t, o, active) {
     }${condHtml(o)}</span>${counter}${go}</div>`;
 }
 
+// What a quest takes: items to hand in, to bring into the raid, and keys; each opens its item.
+function questItemsHtml(t) {
+    const q = Logic.questItems(t, S.st.objs);
+    const chip = (e) =>
+        `<button data-item="${e.id}"${e.optional ? ' class="opt"' : ""}><img src="${itemIcon(e.id)}" alt="">${e.n > 1 ? e.n.toLocaleString() + " × " : ""}${esc(itemShort(e.id) || itemName(e.id))}${
+            e.fir ? ' <span class="fir">FIR</span>' : ""
+        }${e.more ? ` <span class="more">or ${e.more} more</span>` : ""}</button>`;
+    const row = (label, list) => (list.length ? `<div class="qi"><span class="dl">${label}</span><div class="chips">${list.map(chip).join("")}</div></div>` : "");
+    const html = row("Hand in", q.handIn) + row("Find", q.find) + row("Bring", q.bring) + row("Keys", q.keys.map((id) => ({ id, n: 1 })));
+    return html ? `<div class="qitems">${html}</div>` : "";
+}
+
 function questCard(t, onMap) {
     const st = taskState(t.id);
     const tr = traderOf(t);
@@ -1389,7 +1401,7 @@ function questCard(t, onMap) {
     if (onMap || sel || active || tracked) {
         const done = t.objectives.filter((o) => S.st.objs[o.id]).length;
         const prog = active && done ? `<div class="prog"><i style="width:${(100 * done) / t.objectives.length}%"></i></div>` : "";
-        body = prog + `<div class="objs">${t.objectives.map((o) => objRow(t, o, active || tracked)).join("")}</div>`;
+        body = prog + questItemsHtml(t) + `<div class="objs">${t.objectives.map((o) => objRow(t, o, active || tracked)).join("")}</div>`;
         if (!onMap && !sel) body += `<div class="obj away"><span>${esc(mapsOf(t).join(", "))}</span></div>`;
     } else {
         const maps = mapsOf(t);
@@ -2176,16 +2188,14 @@ function onHotkey(name) {
 
 let prefsTimer = null;
 // Price check: the item a right-click in the game read, shown on this screen.
-async function onPriceRead(lines) {
-    if (OVERLAY || !S.overview) return;
-    const id = Logic.findItem(lines, S.overview.items);
-    if (!id) return;
-    const it = await fetch(apiUrl("item", `&id=${encodeURIComponent(id)}`)).then((r) => r.json()).catch(() => null);
-    if (!it) return;
+// The core read the screen around a right-click in the game and matched the item there.
+function onPriceRead(it) {
+    if (OVERLAY || !it || !it.id) return;
+    const id = it.id;
     const flea = it.avg || it.low || null;
     const slots = it.size ? (it.size[0] || 1) * (it.size[1] || 1) : 1;
     const tr = it.trader && it.trader[1] ? it.trader : null;
-    const trader = tr ? (S.overview.traders[tr[0]] || {}).name || "" : "";
+    const trader = tr ? it.traderName || (S.overview && (S.overview.traders[tr[0]] || {}).name) || "" : "";
     const need = neededIds().get(id);
     const box = $("#priceCard");
     box.innerHTML = `<img src="${itemIcon(id)}" alt=""><div class="nn"><b>${esc(it.name)}</b><span>${flea ? `Flea <b>${rub(flea)}</b>${slots > 1 ? ` · ${rub(Math.round(flea / slots))}/slot` : ""}` : "No flea price"}</span>${

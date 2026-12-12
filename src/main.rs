@@ -272,7 +272,18 @@ fn build_webview(
     who: Who,
 ) -> WebView {
     let url = if who == Who::Overlay { "http://rm.localhost/index.html?overlay=1" } else { "http://rm.localhost/index.html" };
-    WebViewBuilder::new_with_web_context(ctx)
+    #[cfg(windows)]
+    use wry::WebViewBuilderExtWindows;
+    let builder = WebViewBuilder::new_with_web_context(ctx);
+    // The page keeps drawing and its timers keep running while another window (the game) is in
+    // front: Chromium counted the window as covered and stopped painting it until clicked
+    // (2026-12-12). wry's own three switches are kept.
+    #[cfg(windows)]
+    let builder = builder.with_additional_browser_args(
+        "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion \
+         --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-background-timer-throttling",
+    );
+    builder
         .with_transparent(who == Who::Overlay)
         .with_background_color(if who == Who::Overlay { (0, 0, 0, 0) } else { (17, 17, 27, 255) })
         .with_asynchronous_custom_protocol("rm".into(), move |_id, req, responder| {
@@ -498,11 +509,36 @@ fn now_ms() -> u64 {
 }
 
 fn main() {
-    // raid-map --read-screen X Y: prints what the price check reads there
+    // raid-map --read-screen X Y: what the price check reads there, the item it finds, how long
+    // each took. raid-map --read-file F: the item a saved read (pricecheck-last.json) finds.
     let args: Vec<String> = std::env::args().collect();
-    if let Some(i) = args.iter().position(|a| a == "--read-screen") {
-        let n = |k: usize| args.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(0);
-        println!("{}", serde_json::to_string(&pricecheck::read_at(n(1), n(2))).unwrap_or_default());
+    let read_screen = args.iter().position(|a| a == "--read-screen");
+    let read_file = args.iter().position(|a| a == "--read-file");
+    if read_screen.is_some() || read_file.is_some() {
+        let t = std::time::Instant::now();
+        let (lines, cell) = match (read_screen, read_file) {
+            (Some(i), _) => {
+                let n = |k: usize| args.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(0);
+                pricecheck::read_at(n(1), n(2))
+            }
+            (_, Some(i)) => {
+                let v: Value = args.get(i + 1).and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+                let lines = serde_json::from_value(v["lines"].clone()).unwrap_or_default();
+                (lines, v["cell"].as_f64().unwrap_or(f64::from(pricecheck::cell_px(1440))) as f32)
+            }
+            _ => unreachable!(),
+        };
+        let read_ms = t.elapsed().as_millis();
+        let store = data::Store::new(cache_dir());
+        let found = store.get("regular", "en", false).ok().map(|d| {
+            let t = std::time::Instant::now();
+            d.price_index();
+            let index_ms = t.elapsed().as_millis();
+            let t = std::time::Instant::now();
+            let id = pricecheck::find(&lines, cell, d.price_index());
+            json!({ "card": id.map(|id| d.price_card(&id)), "index_ms": index_ms, "find_ms": t.elapsed().as_millis() })
+        });
+        println!("{}", json!({ "lines": lines, "cell": cell, "read_ms": read_ms, "found": found }));
         return;
     }
     if self_install() {
@@ -622,10 +658,16 @@ fn main() {
     let price_on = Arc::new(std::sync::atomic::AtomicBool::new(settings.price_check.unwrap_or(true)));
     {
         let p = proxy.clone();
-        pricecheck::start(price_on.clone(), move |lines| {
+        let st = store.clone();
+        pricecheck::start(price_on.clone(), move |lines, cell| {
+            // matched here, against every item: the page knew only quest, hideout and map items
+            let data = st.last();
+            let card = data.as_ref().and_then(|d| pricecheck::find(&lines, cell, d.price_index()).map(|id| d.price_card(&id)));
+            if let Some(card) = card {
+                let _ = p.send_event(UserEvent::Price(card));
+            }
             // the last read, to see what the game showed when a check finds nothing
-            let _ = std::fs::write(cache_dir().join("pricecheck-last.json"), serde_json::to_vec(&lines).unwrap_or_default());
-            let _ = p.send_event(UserEvent::Price(json!(lines)));
+            let _ = std::fs::write(cache_dir().join("pricecheck-last.json"), serde_json::to_vec(&json!({ "lines": lines, "cell": cell })).unwrap_or_default());
         });
     }
     let hp = proxy.clone();

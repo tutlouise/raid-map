@@ -92,20 +92,6 @@ test("route walks to the nearest open objective each time, each objective once",
     assert.equal(Logic.route([], null).stops.length, 0);
 });
 
-test("price check finds the item named beside the pointer, else the nearest cell's short name", () => {
-    const items = { a: ["Salewa first aid kit", "Salewa", 1], b: ["Graphics card", "GPU", 2], c: ["Physical Bitcoin", "0.2BTC", 3], d: ["Ox", "Ox", 4] };
-    const w = (text, x, y) => ({ text, x, y, w: text.length * 7, h: 12 });
-    // the hover name, split over words, on a line with other text
-    assert.equal(Logic.findItem([{ words: [w("Graphics", 20, -30), w("card", 80, -30), w("2/2", 120, -30)] }], items), "b");
-    // a misread letter still finds a long name
-    assert.equal(Logic.findItem([{ words: [w("Physlcal", 10, 10), w("Bitcoin", 70, 10)] }], items), "c");
-    // only short names: the nearest one
-    assert.equal(Logic.findItem([{ words: [w("GPU", 200, -80)] }, { words: [w("Salewa", 30, -20)] }], items), "a");
-    // a full name beats a nearer short name
-    assert.equal(Logic.findItem([{ words: [w("Salewa", 5, -5)] }, { words: [w("Graphics", 300, 80), w("card", 360, 80)] }], items), "b");
-    assert.equal(Logic.findItem([{ words: [w("nothing", 0, 0)] }], items), null);
-});
-
 test("a position counts only for the raid it was taken in", () => {
     const at = (s) => new Date(s.replace(" ", "T")).getTime();
     const fix = { at: at("2026-12-10 20:30:00") };
@@ -118,4 +104,24 @@ test("a position counts only for the raid it was taken in", () => {
     assert.equal(Logic.fixCurrent(fix, { state: "menu" }, at("2026-12-10 21:10:00")), true);
     assert.equal(Logic.fixCurrent(fix, { state: "menu" }, at("2026-12-11 10:00:00")), false);
     assert.equal(Logic.fixCurrent(null, { state: "raid" }, 0), false);
+});
+
+test("a quest's card lists what to hand in, bring and the keys, less ticked objectives", () => {
+    const t = {
+        keys: [{ map: "m", keys: ["key1"] }],
+        objectives: [
+            { id: "a", type: "findItem", items: ["salewa"], count: 3, fir: true },
+            { id: "b", type: "giveItem", items: ["salewa"], count: 3, fir: true },
+            { id: "c", type: "giveItem", items: ["gpu", "tetriz", "vpx"], count: 1 },
+            { id: "d", type: "plantItem", items: ["wifi"], count: 2 },
+            { id: "e", type: "mark", markerItem: "ms2000" },
+            { id: "f", type: "findItem", items: ["watch"], count: 1, cond: { keys: ["key2"] } },
+        ],
+    };
+    const q = Logic.questItems(t, {});
+    assert.deepEqual(q.handIn.map((e) => [e.id, e.n, e.fir, e.more]), [["salewa", 3, true, 0], ["gpu", 1, false, 2]]);
+    assert.deepEqual(q.bring.map((e) => [e.id, e.n]), [["wifi", 2], ["ms2000", 1]]);
+    assert.deepEqual(q.find.map((e) => e.id), ["watch"], "found, not handed in");
+    assert.deepEqual(q.keys, ["key1", "key2"], "the door an objective sits behind is a key, not something to bring");
+    assert.deepEqual(Logic.questItems(t, { d: true, e: true }).bring, [], "ticked objectives drop out");
 });

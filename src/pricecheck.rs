@@ -3,13 +3,14 @@
 //! The page matches that text to an item and shows its price. Nothing of the game is read but
 //! what is on the screen; the click still goes to the game.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, OnceLock};
 
 /// One word the recognizer read, its box relative to the pointer, in screen pixels.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Word {
     pub text: String,
     pub x: i32,
@@ -19,7 +20,7 @@ pub struct Word {
 }
 
 /// A line of words.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Line {
     pub text: String,
     pub words: Vec<Word>,
@@ -27,15 +28,23 @@ pub struct Line {
 
 static CLICKS: OnceLock<SyncSender<(i32, i32)>> = OnceLock::new();
 
-/// The area read around the pointer: wide to the sides (the item's name pops up beside it),
-/// mostly above (the cell's short name sits at its top).
-const LEFT: i32 = 420;
-const RIGHT: i32 = 520;
-const UP: i32 = 220;
-const DOWN: i32 = 110;
+/// The area read around the pointer, in inventory cells: the clicked item's short name sits in
+/// its top-right corner (up to 6 cells right and 4.5 up for a long gun), its full name pops up
+/// just below-right of the pointer.
+const LEFT: f32 = 1.5;
+const RIGHT: f32 = 6.0;
+const UP: f32 = 4.5;
+const DOWN: f32 = 2.0;
 
-/// Starts the mouse watch and the reader. `on_read` gets the lines read for each check.
-pub fn start(enabled: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>) + Send + 'static) {
+/// An inventory cell's side in screen pixels: 63 at 1080 lines, the game's UI grows with the
+/// screen's height.
+pub fn cell_px(screen_h: i32) -> f32 {
+    63.0 * screen_h.max(480) as f32 / 1080.0
+}
+
+/// Starts the mouse watch and the reader. `on_read` gets the lines read for each check and the
+/// cell size there.
+pub fn start(enabled: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>, f32) + Send + 'static) {
     let (tx, rx) = sync_channel::<(i32, i32)>(1);
     if CLICKS.set(tx).is_err() {
         return;
@@ -43,19 +52,17 @@ pub fn start(enabled: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>) + Send + 'sta
     std::thread::spawn(move || {
         // SAFETY: COM for this thread, for the recognizer.
         unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0) };
-        let mut engine = None;
+        // made now: the first one takes ~0.4 s, which the first check of a session waited for
+        let engine = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().ok();
         while let Ok((x, y)) = rx.recv() {
             if !enabled.load(Ordering::Relaxed) || !crate::game_in_front() || !pointer_showing() {
                 continue;
             }
-            let Some((pixels, left, top, w, h)) = capture(x, y) else { continue };
-            if engine.is_none() {
-                engine = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().ok();
-            }
+            let Some((pixels, left, top, w, h, cell)) = capture(x, y) else { continue };
             let Some(eng) = engine.as_ref() else { continue };
             if let Ok(lines) = read(eng, &pixels, w, h, left - x, top - y) {
                 if !lines.is_empty() {
-                    on_read(lines);
+                    on_read(lines, cell);
                 }
             }
         }
@@ -75,13 +82,17 @@ pub fn start(enabled: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>) + Send + 'sta
     });
 }
 
-/// Reads the screen around (x, y) once and returns what it read: for checking the reader.
-pub fn read_at(x: i32, y: i32) -> Vec<Line> {
-    // SAFETY: COM for this thread, for the recognizer.
-    unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0) };
-    let Some((px, left, top, w, h)) = capture(x, y) else { return Vec::new() };
-    let Ok(engine) = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages() else { return Vec::new() };
-    read(&engine, &px, w, h, left - x, top - y).unwrap_or_default()
+/// Reads the screen around (x, y) once and returns what it read and the cell size: for checking
+/// the reader.
+pub fn read_at(x: i32, y: i32) -> (Vec<Line>, f32) {
+    // SAFETY: COM for this thread, for the recognizer; screen pixels as the app (tao) sees them.
+    unsafe {
+        windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0);
+        windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let Some((px, left, top, w, h, cell)) = capture(x, y) else { return (Vec::new(), 0.0) };
+    let Ok(engine) = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages() else { return (Vec::new(), cell) };
+    (read(&engine, &px, w, h, left - x, top - y).unwrap_or_default(), cell)
 }
 
 /// The hook only notes where a right button went down and passes the click on at once.
@@ -106,21 +117,28 @@ fn pointer_showing() -> bool {
     unsafe { GetCursorInfo(&mut ci) != 0 && ci.flags & CURSOR_SHOWING != 0 }
 }
 
-/// The screen around (x, y): BGRA pixels, its left and top, width and height.
-fn capture(x: i32, y: i32) -> Option<(Vec<u8>, i32, i32, i32, i32)> {
+/// The screen around (x, y) on its monitor: BGRA pixels, its left and top, width and height,
+/// and the inventory cell size there.
+fn capture(x: i32, y: i32) -> Option<(Vec<u8>, i32, i32, i32, i32, f32)> {
+    use windows_sys::Win32::Foundation::POINT;
     use windows_sys::Win32::Graphics::Gdi::{
-        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, MonitorFromPoint, ReleaseDC, SelectObject,
+        BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
     };
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN};
     // SAFETY: GDI objects made here are released before returning; the buffer fits w*h*4.
     unsafe {
-        let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-        let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-        let left = (x - LEFT).max(vx);
-        let top = (y - UP).max(vy);
-        let w = ((x + RIGHT).min(vx + vw) - left).max(0);
-        let h = ((y + DOWN).min(vy + vh) - top).max(0);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut mi) == 0 {
+            return None;
+        }
+        let m = mi.rcMonitor;
+        let cell = cell_px(m.bottom - m.top);
+        let span = |cells: f32| (cells * cell).round() as i32;
+        let left = (x - span(LEFT)).max(m.left);
+        let top = (y - span(UP)).max(m.top);
+        let w = ((x + span(RIGHT)).min(m.right) - left).max(0);
+        let h = ((y + span(DOWN)).min(m.bottom) - top).max(0);
         if w < 16 || h < 16 {
             return None;
         }
@@ -151,7 +169,7 @@ fn capture(x: i32, y: i32) -> Option<(Vec<u8>, i32, i32, i32, i32)> {
         for a in px.iter_mut().skip(3).step_by(4) {
             *a = 255;
         }
-        Some((px, left, top, w, h))
+        Some((px, left, top, w, h, cell))
     }
 }
 
@@ -195,9 +213,220 @@ fn read(engine: &windows::Media::Ocr::OcrEngine, px: &[u8], w: i32, h: i32, dx: 
     Ok(lines)
 }
 
+/// Every item's names, normalized, and its size in cells.
+#[derive(Default)]
+pub struct Index {
+    full: HashMap<String, String>,
+    full_loose: HashMap<String, String>,
+    /// full names by length, for a near miss
+    by_len: HashMap<usize, Vec<String>>,
+    short: HashMap<String, Vec<String>>,
+    short_loose: HashMap<String, Vec<String>>,
+    size: HashMap<String, (i32, i32)>,
+}
+
+/// Lower case letters and digits only.
+pub fn norm(s: &str) -> String {
+    s.chars().flat_map(char::to_lowercase).filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// The letters the game's font makes look alike, as one: 0 O Ø, 1 I l, 5 S, 8 B, 2 Z.
+pub fn loose(n: &str) -> String {
+    n.chars()
+        .map(|c| match c {
+            'o' | 'ø' => '0',
+            'i' | 'l' => '1',
+            's' => '5',
+            'b' => '8',
+            'z' => '2',
+            c => c,
+        })
+        .collect()
+}
+
+impl Index {
+    pub fn add(&mut self, id: &str, name: &str, short: &str, size: (i32, i32)) {
+        let n = norm(name);
+        if n.len() >= 4 && !self.full.contains_key(&n) {
+            self.full.insert(n.clone(), id.to_string());
+            self.full_loose.entry(loose(&n)).or_insert_with(|| id.to_string());
+            self.by_len.entry(n.chars().count()).or_default().push(n);
+        }
+        let s = norm(short);
+        if !s.is_empty() {
+            self.short.entry(s.clone()).or_default().push(id.to_string());
+            self.short_loose.entry(loose(&s)).or_default().push(id.to_string());
+        }
+        self.size.insert(id.to_string(), (size.0.max(1), size.1.max(1)));
+    }
+
+    fn full_near(&self, n: &str) -> Option<(&String, f32)> {
+        let len = n.chars().count();
+        let mut best: Option<(&String, f32)> = None;
+        for l in len.saturating_sub(2)..=len + 2 {
+            for name in self.by_len.get(&l).into_iter().flatten() {
+                let r = 1.0 - lev(n, name) as f32 / len.max(l) as f32;
+                if r >= 0.88 && best.is_none_or(|b| r > b.1) {
+                    best = self.full.get(name).map(|id| (id, r));
+                }
+            }
+        }
+        best
+    }
+}
+
+fn lev(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != *cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// The item the right-click was on, from the words read around the pointer (boxes relative to
+/// it, in pixels) and the cell size. In order:
+/// 1. a full name in the hover box just below-right of the pointer;
+/// 2. a short name sitting where an item of its size, with the pointer inside it, has its
+///    name: the cell's top-right corner (a name in a neighbour's corner puts the pointer
+///    outside that neighbour);
+/// 3. the short name nearest above and right of the pointer.
+///
+/// Before 0.10.0 any name in a 940 x 330 area counted, a full name anywhere beating the cell's
+/// own short name, and only quest, hideout and this map's items were known.
+pub fn find(lines: &[Line], cell: f32, ix: &Index) -> Option<String> {
+    let c = cell.max(20.0);
+    let mut best: Option<(f32, String)> = None;
+    let mut offer = |score: f32, id: &String| {
+        if best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, id.clone()));
+        }
+    };
+    for line in lines {
+        let ws = &line.words;
+        for i in 0..ws.len() {
+            let mut text = String::new();
+            for j in i..ws.len().min(i + 8) {
+                text.push_str(&ws[j].text);
+                let n = norm(&text);
+                if n.is_empty() {
+                    continue;
+                }
+                let (x, y) = (ws[i].x as f32, ws[i].y.min(ws[j].y) as f32);
+                let right = (ws[j].x + ws[j].w) as f32;
+                let mid = (x + right) / 2.0;
+                // 1: the hover box with the full name
+                // below the pointer's tip: a cell's own name sits above it, and is a full name too (Bolts)
+                let hover = x > -c && x < 2.5 * c && y >= 0.0 && y < 1.8 * c;
+                if hover && n.chars().count() >= 4 {
+                    let near = (mid.abs() + y.abs()) / c;
+                    if let Some(id) = ix.full.get(&n) {
+                        offer(300.0 - near, id);
+                    } else if let Some(id) = ix.full_loose.get(&loose(&n)) {
+                        offer(290.0 - near, id);
+                    } else if n.chars().count() >= 10 {
+                        if let Some((id, r)) = ix.full_near(&n) {
+                            offer(270.0 + 10.0 * r - near, id);
+                        }
+                    }
+                }
+                // 2 and 3: a short name in a cell's corner
+                let exact = ix.short.get(&n);
+                let ids = exact.or_else(|| if n.chars().count() >= 3 { ix.short_loose.get(&loose(&n)) } else { None });
+                let Some(ids) = ids else { continue };
+                let quality = if exact.is_some() { 1.0 } else { 0.5 };
+                // the item's top-right corner, from its name's box
+                let (cr, ct) = (right + 0.1 * c, y - 0.15 * c);
+                let slack = 0.2 * c;
+                for id in ids {
+                    let (w, h) = ix.size.get(id).copied().unwrap_or((1, 1));
+                    let fits = |w: i32, h: i32| {
+                        let (l, b) = (cr - w as f32 * c, ct + h as f32 * c);
+                        l - slack <= 0.0 && 0.0 <= cr + slack && ct - slack <= 0.0 && 0.0 <= b + slack
+                    };
+                    // turned on its side is rarer; of two that fit, the nearer corner
+                    let corner = (cr.max(0.0) + (-ct).max(0.0)) / c * 0.3;
+                    if fits(w, h) {
+                        offer(200.0 + quality * 10.0 - corner, id);
+                    } else if fits(h, w) {
+                        offer(197.0 + quality * 10.0 - corner, id);
+                    } else if right > -0.2 * c && y < 0.2 * c && y > -UP * c {
+                        offer(100.0 + quality * 10.0 - (right.max(0.0) + (-y).max(0.0)) / c, id);
+                    }
+                }
+            }
+        }
+    }
+    best.map(|b| b.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn word(text: &str, x: i32, y: i32, w: i32) -> Line {
+        Line { text: text.into(), words: vec![Word { text: text.into(), x, y, w, h: 12 }] }
+    }
+
+    fn index() -> Index {
+        let mut ix = Index::default();
+        ix.add("mag", "AK-74 5.45x39 6L20 30-round magazine", "6L20", (1, 2));
+        ix.add("salewa", "Salewa first aid kit", "Salewa", (1, 2));
+        ix.add("bolts", "Bolts", "Bolts", (1, 1));
+        ix.add("scavbp", "Scav backpack", "ScavBP", (4, 5));
+        ix.add("akm", "Kalashnikov AKM 7.62x39 assault rifle", "AKM", (5, 2));
+        ix.add("pm", "Makarov PM 9x18PM pistol", "PM", (2, 1));
+        ix
+    }
+
+    #[test]
+    fn the_name_in_the_clicked_cells_corner_wins_over_its_neighbours() {
+        let c = cell_px(1440); // 84 px
+        // pointer in the middle of a 1x1 cell: its name ~10 px from the cell's top, right aligned
+        let lines = vec![
+            word("Bolts", 0, -32, 30),        // own corner: right edge +30, the cell's right ~ +42
+            word("Salewa", 84, -32, 40),      // the cell to the right
+            word("6L20", -60, -32, 30),       // the cell to the left
+            word("ScavBP", 160, -200, 50),    // something up and right
+        ];
+        assert_eq!(find(&lines, c, &index()).as_deref(), Some("bolts"));
+    }
+
+    #[test]
+    fn a_big_item_clicked_low_and_left_is_still_found_by_its_size() {
+        let c = cell_px(1440);
+        // a 5x2 rifle: pointer in its bottom-left cell, its name at the top-right, 4 cells right
+        let lines = vec![word("AKM", 4 * 84 - 10, -84 - 32, 34), word("Bolts", 20, -84 - 32 - 84, 30)];
+        assert_eq!(find(&lines, c, &index()).as_deref(), Some("akm"));
+    }
+
+    #[test]
+    fn the_hover_box_names_the_item_and_look_alike_letters_still_match() {
+        let c = cell_px(1440);
+        let lines = vec![
+            Line { text: "Salewa first aid kit".into(), words: ["Salewa", "first", "aid", "kit"].iter().enumerate().map(|(i, t)| Word { text: t.to_string(), x: 20 + 50 * i as i32, y: 24, w: 45, h: 12 }).collect() },
+            word("Bolts", 0, -32, 30),
+        ];
+        assert_eq!(find(&lines, c, &index()).as_deref(), Some("salewa"));
+        // a misread letter in a long hover name
+        let bitcoin = Line { text: "Physlcal Bitcoin".into(), words: vec![Word { text: "Physlcal".into(), x: 16, y: 20, w: 60, h: 12 }, Word { text: "Bitcoin".into(), x: 80, y: 20, w: 50, h: 12 }] };
+        let mut ix = index();
+        ix.add("btc", "Physical Bitcoin", "0.2BTC", (1, 1));
+        assert_eq!(find(&[bitcoin], c, &ix).as_deref(), Some("btc"));
+        // the font's 0 read as O, its 1 as l: 6L2O -> the magazine (1x2: pointer in its top cell)
+        assert_eq!(find(&[word("6L2O", -10, -32, 30)], c, &index()).as_deref(), Some("mag"));
+    }
+
+    #[test]
+    fn a_slot_header_or_far_text_finds_nothing() {
+        let c = cell_px(1440);
+        let lines = vec![word("BACKPACK", -191, -68, 94), word("ScavBP", -152, -42, 60)];
+        assert_eq!(find(&lines, c, &index()), None, "both sit left of the pointer: another cell");
+    }
 
     #[test]
     fn upscale_doubles_each_pixel() {

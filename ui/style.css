@@ -517,3 +517,10 @@ body.overlay .lbl { opacity: 0.8; }
 #keyList .nrow.need .nn span { color: var(--peach); }
 .tab > * { flex-shrink: 0; }
 .hint { color: var(--ov1); font-size: 11px; padding: 2px 4px; display: block; }
+
+/* a quest's items: hand in, bring, keys */
+.qitems { display: flex; flex-direction: column; gap: 4px; margin: 4px 0 6px; }
+.qi { display: flex; align-items: flex-start; gap: 6px; }
+.qi > .dl { flex: 0 0 52px; padding-top: 5px; font-size: 11px; color: var(--sub0); }
+.qi .chips button.opt { opacity: 0.6; }
+.chips .more { color: var(--ov1); font-size: 10.5px; }

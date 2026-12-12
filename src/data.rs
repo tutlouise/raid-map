@@ -58,11 +58,13 @@ fn cached(cache: &Path, rel: &str, url: &str, refresh: bool) -> Result<Vec<u8>, 
 pub struct Store {
     pub cache: PathBuf,
     loaded: Mutex<HashMap<String, Arc<Data>>>,
+    /// the data the page asked for last: the price check reads the same mode and language
+    last: Mutex<Option<Arc<Data>>>,
 }
 
 impl Store {
     pub fn new(cache: PathBuf) -> Self {
-        Store { cache, loaded: Mutex::new(HashMap::new()) }
+        Store { cache, loaded: Mutex::new(HashMap::new()), last: Mutex::new(None) }
     }
 
     pub fn get(&self, mode: &str, lang: &str, refresh: bool) -> Result<Arc<Data>, String> {
@@ -70,8 +72,9 @@ impl Store {
         let lang = if LANGS.contains(&lang) { lang } else { "en" };
         let key = format!("{mode}:{lang}");
         if !refresh {
-            if let Some(d) = self.loaded.lock().unwrap().get(&key) {
-                return Ok(d.clone());
+            if let Some(d) = self.loaded.lock().unwrap().get(&key).cloned() {
+                *self.last.lock().unwrap() = Some(d.clone());
+                return Ok(d);
             }
         }
         let mut raw: HashMap<String, Value> = HashMap::new();
@@ -91,7 +94,13 @@ impl Store {
             .unwrap_or_else(|| serde_json::from_str(MAP_DEFS_BUNDLED).expect("bundled maps.json"));
         let data = Arc::new(Data::new(mode, raw, defs));
         self.loaded.lock().unwrap().insert(key, data.clone());
+        *self.last.lock().unwrap() = Some(data.clone());
         Ok(data)
+    }
+
+    /// The data the page asked for last, if any is loaded.
+    pub fn last(&self) -> Option<Arc<Data>> {
+        self.last.lock().unwrap().clone()
     }
 
     /// A map picture from assets.tarkov.dev, kept on disk after the first load.
@@ -129,6 +138,8 @@ pub struct Data {
     def_for: HashMap<String, String>,
     /// quest -> quests that must be finished before it
     pub requires: HashMap<String, Vec<String>>,
+    /// every item's names, for the price check: built on its first use
+    price_index: std::sync::OnceLock<crate::pricecheck::Index>,
 }
 
 fn obj(v: &Value) -> Map<String, Value> {
@@ -255,6 +266,7 @@ impl Data {
             defs,
             def_for,
             requires,
+            price_index: std::sync::OnceLock::new(),
         }
     }
 
@@ -364,6 +376,32 @@ impl Data {
         let i = self.items.get(id)?;
         let pos = |k: &str| i[k].as_i64().filter(|p| *p > 0);
         pos("avg24hPrice").or_else(|| pos("lastLowPrice")).or_else(|| pos("basePrice"))
+    }
+
+    /// Every item's full and short name and its size, for the price check.
+    pub fn price_index(&self) -> &crate::pricecheck::Index {
+        self.price_index.get_or_init(|| {
+            let mut ix = crate::pricecheck::Index::default();
+            for (id, it) in &self.items {
+                let (name, short) = self.item_name(id);
+                let size = (it["width"].as_i64().unwrap_or(1) as i32, it["height"].as_i64().unwrap_or(1) as i32);
+                ix.add(id, &name, &short, size);
+            }
+            ix
+        })
+    }
+
+    /// What the price card shows for one item.
+    pub fn price_card(&self, id: &str) -> Value {
+        let (name, short) = self.item_name(id);
+        let it = self.items.get(id);
+        let pos = |k: &str| it.and_then(|i| i[k].as_i64()).filter(|p| *p > 0);
+        let trader = it.map(|i| i["trader"].clone()).filter(|t| t.is_array());
+        let trader_name = trader.as_ref().and_then(|t| t[0].as_str()).and_then(|tid| self.traders.get(tid)).map(|t| self.t(&t["name"]));
+        json!({
+            "id": id, "name": name, "short": short, "avg": pos("avg24hPrice"), "low": pos("lastLowPrice"),
+            "size": it.map(|i| json!([i["width"], i["height"]])), "trader": trader, "traderName": trader_name,
+        })
     }
 
     fn item_name(&self, id: &str) -> (String, String) {

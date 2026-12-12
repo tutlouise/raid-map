@@ -127,65 +127,36 @@
         return { stops, total };
     }
 
-    // Price check: which item the text read around the pointer names. A full item name (the game
-    // shows one beside the pointer) beats a short name (each cell shows one at its top); among
-    // equals the one nearest the pointer wins. items: { id: [name, short, ...] }.
-    const norm = (s) => (s || "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
-    function lev(a, b) {
-        if (a === b) return 0;
-        let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
-        for (let i = 1; i <= a.length; i++) {
-            const cur = [i];
-            for (let j = 1; j <= b.length; j++) cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
-            prev = cur;
-        }
-        return prev[b.length];
-    }
-    let index = null;
-    function itemIndex(items) {
-        if (index && index.items === items) return index;
-        const names = new Map();
-        const shorts = new Map();
-        for (const [id, v] of Object.entries(items)) {
-            const n = norm(v[0]);
-            if (n && !names.has(n)) names.set(n, id);
-            const s = norm(v[1]);
-            if (s) shorts.set(s, (shorts.get(s) || []).concat(id));
-        }
-        index = { items, names, shorts, nameList: [...names.keys()] };
-        return index;
-    }
-    function findItem(lines, items) {
-        const ix = itemIndex(items);
-        let best = null;
-        const offer = (id, score, box) => {
-            const d = Math.hypot(box.x + box.w / 2, box.y + box.h / 2);
-            if (!best || score > best.score || (score === best.score && d < best.d)) best = { id, score, d };
-        };
-        for (const line of lines) {
-            const ws = line.words || [];
-            if (!ws.length) continue;
-            // every run of consecutive words: a name can share a line with other text
-            for (let i = 0; i < ws.length; i++) {
-                let text = "";
-                for (let j = i; j < Math.min(ws.length, i + 8); j++) {
-                    text += ws[j].text;
-                    const n = norm(text);
-                    const box = { x: ws[i].x, y: Math.min(ws[i].y, ws[j].y), w: ws[j].x + ws[j].w - ws[i].x, h: Math.max(ws[i].h, ws[j].h) };
-                    if (n.length >= 4 && ix.names.has(n)) offer(ix.names.get(n), 3 + n.length / 100, box);
-                    else if (n.length >= 10) {
-                        for (const name of ix.nameList) {
-                            if (Math.abs(name.length - n.length) > 2) continue;
-                            const r = 1 - lev(n, name) / Math.max(n.length, name.length);
-                            if (r >= 0.88) offer(ix.names.get(name), 2 + r, box);
-                        }
-                    }
-                    const sh = ix.shorts.get(n);
-                    if (n.length >= 2 && sh && sh.length === 1) offer(sh[0], 1 + n.length / 100, box);
-                }
+    // One quest's items, for its card: what to hand in (count, found in raid, any of a list), what
+    // only has to be found, what to bring into the raid (to plant, mark or use) and its keys
+    // (the quest's and the doors its objectives sit behind). Ticked objectives drop out.
+    function questItems(t, ticks) {
+        const handIn = new Map();
+        const bring = new Map();
+        const doors = new Set();
+        for (const o of openObjectives(t, ticks || {})) {
+            const list = o.items || [];
+            if (HAND_IN.has(o.type) && list.length) {
+                const e = handIn.get(list[0]) || { id: list[0], n: 0, fir: false, more: 0, optional: true, give: false };
+                e.give = e.give || o.type === "giveItem";
+                e.n = Math.max(e.n, o.count || 1);
+                e.fir = e.fir || !!o.fir;
+                e.more = Math.max(e.more, list.length - 1);
+                e.optional = e.optional && !!o.optional;
+                handIn.set(list[0], e);
+            } else if (BRING.has(o.type)) {
+                const id = o.markerItem || list[0];
+                if (!id) continue;
+                const e = bring.get(id) || { id, n: 0, more: o.markerItem ? 0 : Math.max(0, list.length - 1) };
+                e.n += o.type === "plantItem" ? o.count || 1 : 1;
+                bring.set(id, e);
             }
+            for (const k of (o.cond && o.cond.keys) || []) doors.add(k);
         }
-        return best ? best.id : null;
+        const keys = [...new Set([...(t.keys || []).flatMap((k) => k.keys || []), ...doors])].filter((id) => !bring.has(id));
+        const got = [...handIn.values()];
+        // a key the quest has you find shows once, as a key
+        return { handIn: got.filter((e) => e.give), find: got.filter((e) => !e.give && !keys.includes(e.id)), bring: [...bring.values()], keys };
     }
 
     // Log times are the PC's local time: "2026-12-10 19:07:09.862".
@@ -251,7 +222,7 @@
         return Math.hypot(zone.p[0] - x, zone.p[2] - z) <= 6;
     }
 
-    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, nextTarget, route, findItem, logTime, raidClock, fixCurrent, clock, leadsTo };
+    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, questItems, nextTarget, route, logTime, raidClock, fixCurrent, clock, leadsTo };
     if (typeof module !== "undefined" && module.exports) module.exports = Logic;
     else root.Logic = Logic;
 })(typeof window !== "undefined" ? window : globalThis);

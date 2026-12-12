@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.12.0 (2026-12-12)
+
+- Objectives tick themselves from the Tasks screen: besides a full count, the green tick the game
+  draws left of a finished objective ticks it in the app (a read never takes a tick away). Every
+  objective is read now, not only counted ones. The game logs a quest's start and finish (which
+  the app already follows) but no single objective. The last Tasks screen read is kept in the
+  cache folder (questread-tasks.bmp) to check the reader; `raid-map --read-tasks FILE.bmp` reads
+  it again.
+
 ## 0.11.0 (2026-12-12)
 
 - Quest counts come from the game. The game writes kill and item counts nowhere on this PC (its

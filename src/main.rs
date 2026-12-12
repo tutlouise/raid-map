@@ -521,10 +521,13 @@ fn main() {
     if let Some(i) = args.iter().position(|a| a == "--read-tasks") {
         let n = |k: usize| args.get(i + k).and_then(|v| v.parse().ok()).unwrap_or(0);
         let t = std::time::Instant::now();
-        let lines = pricecheck::read_monitor(n(1), n(2));
+        // --read-tasks FILE.bmp: the same on a saved screen (questread-tasks.bmp)
+        let saved = args.get(i + 1).filter(|a| a.ends_with(".bmp")).and_then(|f| std::fs::read(f).ok()).and_then(|b| pricecheck::read_bmp(&b));
+        let (lines, px, w, h) = saved.unwrap_or_else(|| pricecheck::read_monitor(n(1), n(2)));
         let read_ms = t.elapsed().as_millis();
         let store = data::Store::new(cache_dir());
-        let found = store.get("regular", "en", false).map(|d| taskread::progress(&lines, d.counted())).unwrap_or_default();
+        let shot = taskread::Shot { px: &px, w, h };
+        let found = store.get("regular", "en", false).map(|d| taskread::progress(&lines, d.counted(), Some(&shot))).unwrap_or_default();
         println!("{}", json!({ "read_ms": read_ms, "found": found, "lines": lines.iter().map(|l| &l.text).collect::<Vec<_>>() }));
         return;
     }
@@ -692,12 +695,17 @@ fn main() {
     {
         let p = proxy.clone();
         let st = store.clone();
-        pricecheck::start_tasks(quest_read_on.clone(), in_raid.clone(), move |lines| {
-            let found = st.last().map(|d| taskread::progress(&lines, d.counted())).unwrap_or_default();
+        pricecheck::start_tasks(quest_read_on.clone(), in_raid.clone(), move |lines, px, w, h| {
+            let shot = taskread::Shot { px, w, h };
+            let (found, matched) = st.last().map(|d| taskread::progress(&lines, d.counted(), Some(&shot))).unwrap_or_default();
             if !found.is_empty() {
                 let _ = p.send_event(UserEvent::Progress(json!(found)));
             }
             let _ = std::fs::write(cache_dir().join("questread-last.json"), serde_json::to_vec(&json!({ "lines": lines, "found": found })).unwrap_or_default());
+            // the last screen that showed objectives, to check the reader against
+            if matched > 0 {
+                let _ = std::fs::write(cache_dir().join("questread-tasks.bmp"), pricecheck::bmp(px, w, h));
+            }
         });
     }
     let hp = proxy.clone();

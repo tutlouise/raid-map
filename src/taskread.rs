@@ -62,17 +62,50 @@ fn lev(a: &[char], b: &[char]) -> usize {
     prev[b.len()]
 }
 
-/// The objectives the screen shows a count for: (objective id, done so far). A line of text
-/// must start an objective's text (it may wrap: the rest is on the next line), and a count
-/// whose total is that objective's sits on its row or just under it, to its right. Objectives
-/// with the same text and total in other quests all get the count: the page keeps it only for
-/// the quest that is running.
-pub fn progress(lines: &[Line], objectives: &[Objective]) -> Vec<(String, i64)> {
-    let counts = counts(lines);
-    if counts.is_empty() {
-        return Vec::new();
+/// The screen's pixels (BGRA, `w` x `h`), the same origin as the words' boxes.
+pub struct Shot<'a> {
+    pub px: &'a [u8],
+    pub w: i32,
+    pub h: i32,
+}
+
+/// What the screen shows for one objective: its count, and whether it is done (a full count,
+/// or the green tick the game draws left of a finished objective).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Seen {
+    pub id: String,
+    pub n: Option<i64>,
+    pub done: bool,
+}
+
+/// The share of green pixels in a box: the game's tick.
+fn green(shot: &Shot, x0: f32, y0: f32, x1: f32, y1: f32) -> f32 {
+    let (x0, x1) = (x0.max(0.0) as i32, x1.min(shot.w as f32) as i32);
+    let (y0, y1) = (y0.max(0.0) as i32, y1.min(shot.h as f32) as i32);
+    let (mut all, mut hit) = (0u32, 0u32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let i = ((y * shot.w + x) * 4) as usize;
+            let Some(p) = shot.px.get(i..i + 3) else { continue };
+            let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            all += 1;
+            if g >= 100 && g > r + 35 && g > b + 35 {
+                hit += 1;
+            }
+        }
     }
-    let mut out: Vec<(String, i64)> = Vec::new();
+    if all == 0 { 0.0 } else { hit as f32 / all as f32 }
+}
+
+/// The objectives the Tasks screen shows, and how many lines of objective text it found. A line
+/// of text must start an objective's text (it may wrap: the rest is on the next line); a count
+/// whose total is that objective's sits on its row or just under it, to its right; a tick sits
+/// just left of it. Objectives with the same text in other quests all get it: the page keeps
+/// it only for the quest that is running.
+pub fn progress(lines: &[Line], objectives: &[Objective], shot: Option<&Shot>) -> (Vec<Seen>, usize) {
+    let counts = counts(lines);
+    let mut out: Vec<Seen> = Vec::new();
+    let mut matched = 0;
     for line in lines {
         let Some(first) = line.words.first() else { continue };
         let t: Vec<char> = loose(&norm(&line.text)).chars().collect();
@@ -83,6 +116,7 @@ pub fn progress(lines: &[Line], objectives: &[Objective]) -> Vec<(String, i64)> 
         let (top, bottom) = line.words.iter().fold((f32::MAX, f32::MIN), |(a, b), w| (a.min(w.y as f32), b.max((w.y + w.h) as f32)));
         let h = (bottom - top).max(8.0);
         let cy = (top + bottom) / 2.0;
+        let mut any = false;
         for o in objectives {
             let ot: Vec<char> = o.text.chars().collect();
             // the line is the objective's text or its start; a few misread letters allowed
@@ -93,18 +127,25 @@ pub fn progress(lines: &[Line], objectives: &[Objective]) -> Vec<(String, i64)> 
             if lev(&t, start) * 100 > t.len() * 12 {
                 continue;
             }
-            let best = counts
-                .iter()
-                .filter(|c| c.of == o.count && c.x > left && c.cy > cy - 1.2 * h && c.cy < cy + 3.5 * h)
-                .min_by(|a, b| (a.cy - cy).abs().total_cmp(&(b.cy - cy).abs()));
-            if let Some(c) = best {
-                if !out.iter().any(|(id, _)| *id == o.id) {
-                    out.push((o.id.clone(), c.n));
-                }
+            any = true;
+            let count = if o.count >= 2 {
+                counts
+                    .iter()
+                    .filter(|c| c.of == o.count && c.x > left && c.cy > cy - 1.2 * h && c.cy < cy + 3.5 * h)
+                    .min_by(|a, b| (a.cy - cy).abs().total_cmp(&(b.cy - cy).abs()))
+                    .map(|c| c.n)
+            } else {
+                None
+            };
+            let ticked = shot.is_some_and(|s| green(s, left - 2.4 * h, top - 0.4 * h, left - 2.0, bottom + 0.4 * h) >= 0.06);
+            let done = ticked || count.is_some_and(|n| n >= o.count);
+            if (count.is_some() || done) && !out.iter().any(|x| x.id == o.id) {
+                out.push(Seen { id: o.id.clone(), n: count, done });
             }
         }
+        matched += usize::from(any);
     }
-    out
+    (out, matched)
 }
 
 #[cfg(test)]
@@ -142,16 +183,39 @@ mod tests {
             line(&[("Eliminate", 1300), ("Scavs", 1390), ("on", 1450), ("Customs", 1480)], 800),
             line(&[("1ø,'1Ø", 2200)], 802),
         ];
-        let mut got = progress(&lines, &objectives());
+        let mut got: Vec<(String, Option<i64>, bool)> = progress(&lines, &objectives(), None).0.into_iter().map(|s| (s.id, s.n, s.done)).collect();
         got.sort();
-        assert_eq!(got, vec![("other".to_string(), 10), ("pmcs".to_string(), 2), ("salewa".to_string(), 0), ("scavs".to_string(), 14)]);
+        let want = [("other", Some(10), true), ("pmcs", Some(2), false), ("salewa", Some(0), false), ("scavs", Some(14), false)];
+        assert_eq!(got, want.iter().map(|(a, b, c)| (a.to_string(), *b, *c)).collect::<Vec<_>>());
     }
 
     #[test]
     fn text_without_a_count_or_a_count_of_another_total_reads_nothing() {
         let lines = vec![line(&[("Eliminate", 1300), ("Scavs", 1390), ("on", 1450), ("Customs", 1480)], 600), line(&[("3/4", 2200)], 602)];
-        assert!(progress(&lines, &objectives()).is_empty());
+        assert!(progress(&lines, &objectives(), None).0.is_empty());
         let far = vec![line(&[("Eliminate", 1300), ("Scavs", 1390), ("on", 1450), ("Customs", 1480)], 600), line(&[("14/15", 2200)], 900)];
-        assert!(progress(&far, &objectives()).is_empty(), "a count far below is another objective's");
+        assert!(progress(&far, &objectives(), None).0.is_empty(), "a count far below is another objective's");
+    }
+
+    #[test]
+    fn a_green_tick_left_of_an_objective_marks_it_done() {
+        let objs = vec![Objective::new("watch", "Locate and obtain the bronze pocket watch on Customs", 1), Objective::new("hand", "Hand over the found item", 1)];
+        let (w, h) = (400, 200);
+        let mut px = vec![30u8; (w * h * 4) as usize];
+        // a green tick at x 60..74, y 40..54: BGRA
+        for y in 40..54 {
+            for x in 60..74 {
+                let i = ((y * w + x) * 4) as usize;
+                px[i..i + 4].copy_from_slice(&[40, 200, 60, 255]);
+            }
+        }
+        let shot = Shot { px: &px, w, h };
+        let lines = vec![
+            line(&[("Locate", 80), ("and", 140), ("obtain", 175), ("the", 235), ("bronze", 265)], 40),
+            line(&[("Hand", 80), ("over", 125), ("the", 165), ("found", 195), ("item", 245)], 100),
+        ];
+        let (seen, matched) = progress(&lines, &objs, Some(&shot));
+        assert_eq!(matched, 2);
+        assert_eq!(seen, vec![Seen { id: "watch".into(), n: None, done: true }], "no tick by the second: nothing said of it");
     }
 }

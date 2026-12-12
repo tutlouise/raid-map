@@ -1226,23 +1226,26 @@ function questPopup(t, o, q) {
     return div;
 }
 
-// Counts read off the game's Tasks screen: [[objective id, done]]. Only a running quest's
-// objective takes one; a full count ticks it.
+// What the game's Tasks screen showed: [{ id, n, done }]. Only a running quest's objective
+// takes it; a full count or the game's tick ticks it, a tick is never taken away by a read.
 function onProgressRead(list) {
     if (OVERLAY || !S.overview || !Array.isArray(list)) return;
     const names = [];
-    for (const [id, n] of list) {
-        const t = S.overview.tasks.find((x) => S.quests.states[x.id] === "active" && x.objectives.some((o) => o.id === id));
-        const o = t && t.objectives.find((x) => x.id === id);
-        if (!o || !(o.count > 1)) continue;
-        const was = S.st.prog[id] || 0;
-        const done = n >= o.count;
-        if (was === n && !!S.st.objs[id] === done) continue;
-        if (n > 0) S.st.prog[id] = n;
-        else delete S.st.prog[id];
-        if (done) S.st.objs[id] = 1;
-        else delete S.st.objs[id];
-        names.push(`${t.name} ${n}/${o.count}`);
+    for (const r of list) {
+        const t = S.overview.tasks.find((x) => S.quests.states[x.id] === "active" && x.objectives.some((o) => o.id === r.id));
+        const o = t && t.objectives.find((x) => x.id === r.id);
+        if (!o) continue;
+        const n = Number.isFinite(r.n) ? r.n : null;
+        const done = !!r.done || (n !== null && n >= (o.count || 1));
+        const sameCount = n === null || (S.st.prog[o.id] || 0) === n;
+        if (sameCount && (!done || S.st.objs[o.id])) continue;
+        if (n !== null) {
+            if (n > 0) S.st.prog[o.id] = n;
+            else delete S.st.prog[o.id];
+        }
+        if (done) S.st.objs[o.id] = 1;
+        else if (n !== null) delete S.st.objs[o.id];
+        names.push(n !== null ? `${t.name} ${n}/${o.count}` : `Done: ${o.text}`);
     }
     if (!names.length) return;
     saveState();

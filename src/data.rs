@@ -140,7 +140,7 @@ pub struct Data {
     pub requires: HashMap<String, Vec<String>>,
     /// every item's names, for the price check: built on its first use
     price_index: std::sync::OnceLock<crate::pricecheck::Index>,
-    /// every objective with a count, for reading quest progress off the screen
+    /// every objective, for reading quest progress off the screen
     counted: std::sync::OnceLock<Vec<crate::taskread::Objective>>,
 }
 
@@ -394,15 +394,16 @@ impl Data {
         })
     }
 
-    /// Every objective with a count of two or more, in this language.
+    /// Every objective with its text in this language and its count (1 when it has none).
     pub fn counted(&self) -> &[crate::taskread::Objective] {
         self.counted.get_or_init(|| {
             let mut out = Vec::new();
             for t in self.tasks.values() {
                 for o in arr(&t["objectives"]) {
-                    let (Some(id), Some(n)) = (o["id"].as_str(), o["count"].as_i64()) else { continue };
+                    let Some(id) = o["id"].as_str() else { continue };
+                    let n = o["count"].as_i64().unwrap_or(1).max(1);
                     let text = self.t(&o["description"]);
-                    if n >= 2 && !text.is_empty() {
+                    if !text.is_empty() {
                         out.push(crate::taskread::Objective::new(id, &text, n));
                     }
                 }

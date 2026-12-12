@@ -86,7 +86,7 @@ pub fn start(enabled: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>, f32) + Send +
 /// Quest progress: a left click in the game's menus (never in a raid) reads the whole screen a
 /// moment later, once the click has changed it, at most every 1.5 s. `on_read` gets the lines:
 /// the Tasks screen shows each objective's count ("14/15"), which the game writes nowhere else.
-pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>) + Send + 'static) {
+pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: impl Fn(Vec<Line>, &[u8], i32, i32) + Send + 'static) {
     use std::sync::mpsc::RecvTimeoutError;
     use std::time::{Duration, Instant};
     let (tx, rx) = sync_channel::<(i32, i32)>(1);
@@ -122,7 +122,7 @@ pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: 
             let Some(px) = grab(ml, mt, w, h) else { continue };
             if let Ok(lines) = read_scaled(eng, &px, w, h, 0, 0, 1) {
                 if !lines.is_empty() {
-                    on_read(lines);
+                    on_read(lines, &px, w, h);
                 }
             }
         }
@@ -130,16 +130,17 @@ pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: 
 }
 
 /// Reads a whole monitor once, as the quest progress read does: for checking it.
-pub fn read_monitor(x: i32, y: i32) -> Vec<Line> {
+pub fn read_monitor(x: i32, y: i32) -> (Vec<Line>, Vec<u8>, i32, i32) {
     // SAFETY: COM for this thread; screen pixels as the app (tao) sees them.
     unsafe {
         windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0);
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    let Some((ml, mt, mr, mb)) = monitor_at(x, y) else { return Vec::new() };
+    let Some((ml, mt, mr, mb)) = monitor_at(x, y) else { return (Vec::new(), Vec::new(), 0, 0) };
     let (w, h) = (mr - ml, mb - mt);
-    let (Some(px), Ok(eng)) = (grab(ml, mt, w, h), windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages()) else { return Vec::new() };
-    read_scaled(&eng, &px, w, h, 0, 0, 1).unwrap_or_default()
+    let (Some(px), Ok(eng)) = (grab(ml, mt, w, h), windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages()) else { return (Vec::new(), Vec::new(), 0, 0) };
+    let lines = read_scaled(&eng, &px, w, h, 0, 0, 1).unwrap_or_default();
+    (lines, px, w, h)
 }
 
 /// Reads the screen around (x, y) once and returns what it read and the cell size: for checking
@@ -247,6 +248,38 @@ fn grab(left: i32, top: i32, w: i32, h: i32) -> Option<Vec<u8>> {
         }
         Some(px)
     }
+}
+
+/// Reads a saved picture (`bmp`'s own layout) as the quest reader reads the screen.
+pub fn read_bmp(bytes: &[u8]) -> Option<(Vec<Line>, Vec<u8>, i32, i32)> {
+    let w = i32::from_le_bytes(bytes.get(18..22)?.try_into().ok()?);
+    let h = -i32::from_le_bytes(bytes.get(22..26)?.try_into().ok()?);
+    let px = bytes.get(54..54 + (w * h * 4) as usize)?.to_vec();
+    // SAFETY: COM for this thread, for the recognizer.
+    unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0) };
+    let eng = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().ok()?;
+    let lines = read_scaled(&eng, &px, w, h, 0, 0, 1).ok()?;
+    Some((lines, px, w, h))
+}
+
+/// A BGRA picture as a 32-bit BMP: the last Tasks screen read is kept, to check the reader.
+pub fn bmp(px: &[u8], w: i32, h: i32) -> Vec<u8> {
+    let size = (w * h * 4) as u32;
+    let mut out = Vec::with_capacity(54 + size as usize);
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(54 + size).to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&(-h).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&32u16.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&px[..(size as usize).min(px.len())]);
+    out
 }
 
 /// Doubles a picture's size: the game's small text reads far better larger.

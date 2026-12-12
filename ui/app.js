@@ -408,11 +408,24 @@ function renderDistances() {
 function onRaid(d) {
     const was = fixHere();
     S.raid = d || { state: "menu" };
+    resetClearedForRaid();
     renderStatus();
     if (was && !fixHere()) {
         renderDistances();
         drawRoute();
     }
+}
+
+// A new raid has its loot back: spots you marked cleared are reset once per raid (pins stay).
+function resetClearedForRaid() {
+    if (OVERLAY || !S.st) return;
+    const st = S.raid.state;
+    const key = S.raid.loaded || S.raid.started;
+    if ((st !== "loading" && st !== "raid") || !key || S.st.clearedFor === key) return;
+    S.st.clearedFor = key;
+    S.st.cleared = {};
+    saveState();
+    restyleDots();
 }
 
 // Ticks visit objectives whose zone you are standing in.
@@ -569,7 +582,7 @@ function clearButton(div, key) {
 function addOutline(group, pts, color, opts = {}) {
     if (!pts || pts.length < 3) return null;
     const poly = L.polygon(pts.map((q) => [q[1], q[0]]), {
-        color, weight: 1.5, fillColor: color, fillOpacity: 0.12, dashArray: opts.dash || null, pane: "zones", interactive: !!opts.popup && !OVERLAY,
+        color, weight: 1.5, fillColor: color, fillOpacity: 0.12, dashArray: opts.dash || null, pane: "zones", interactive: (!!opts.popup || !!opts.hover) && !OVERLAY,
     });
     if (opts.popup && !OVERLAY) poly.bindPopup(opts.popup, { maxWidth: 320 });
     poly.addTo(group);
@@ -1175,9 +1188,15 @@ function drawQuestMarks() {
         const isItem = q.kind === "questItem";
         const group = isItem ? S.groups.questItems : S.groups.quests;
         const pop = () => questPopup(t, o, q);
-        if (!isItem) addOutline(group, q.outline, "#fab387", { dash: "5 4" });
+        const zone = isItem ? null : addOutline(group, q.outline, "#fab387", { dash: "5 4", hover: true });
         const m = addMarker(group, q.p, isItem ? "qitem" : "quest", OBJ_GLYPH[q.kind] || "dot", isItem ? 18 : 22, pop, { top: q.top, bottom: q.bottom });
         m._dimRef.quest = true;
+        // hovering a quest's point or zone names the quest and the objective there
+        if (!OVERLAY) {
+            const tip = `<b>${esc(t.name)}</b>${o.text ? `<span>${esc(o.text)}</span>` : ""}`;
+            m.bindTooltip(tip, { direction: "top", offset: [0, isItem ? -10 : -12], className: "qtip", opacity: 1 });
+            if (zone) zone.bindTooltip(tip, { sticky: true, className: "qtip", opacity: 1 });
+        }
         const sel = q.task === S.selTask;
         m.on("add", () => {
             const e = m.getElement() && m.getElement().firstChild;

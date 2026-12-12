@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.13.0 (2026-12-12)
+
+- Hovering a quest's point or zone on the map names the quest and the objective there.
+- Spots marked Cleared reset when a new raid loads (its loot is back); your pins stay. Once per
+  raid: a restart of the app mid-raid keeps what you marked in it.
+
 ## 0.12.0 (2026-12-12)
 
 - Objectives tick themselves from the Tasks screen: besides a full count, the green tick the game

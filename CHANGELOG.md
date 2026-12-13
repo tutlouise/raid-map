@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.14.0 (2026-12-12)
+
+- Keep warning on the price card: an item any unfinished quest or unbuilt hideout level still
+  takes gets a "Keep" bar naming them, with how many and whether found in raid is needed. Red
+  when a running quest or the next level of a station takes it, yellow when only later ones do.
+  It covered only running or tracked quests and the next hideout level, as one small word.
+
 ## 0.13.0 (2026-12-12)
 
 - Hovering a quest's point or zone on the map names the quest and the objective there.

@@ -125,3 +125,19 @@ test("a quest's card lists what to hand in, bring and the keys, less ticked obje
     assert.deepEqual(q.keys, ["key1", "key2"], "the door an objective sits behind is a key, not something to bring");
     assert.deepEqual(Logic.questItems(t, { d: true, e: true }).bring, [], "ticked objectives drop out");
 });
+
+test("the keep list names every unfinished quest and hideout level that takes an item", () => {
+    const overview = {
+        tasks: [
+            { id: "a", name: "Shortage", objectives: [{ id: "a1", type: "giveItem", items: ["salewa"], count: 3, fir: true }] },
+            { id: "b", name: "Later quest", objectives: [{ id: "b1", type: "giveItem", items: ["salewa"], count: 5 }, { id: "b2", type: "giveItem", items: ["rub"], count: 1000 }] },
+            { id: "c", name: "Done quest", objectives: [{ id: "c1", type: "giveItem", items: ["gpu"], count: 1 }] },
+        ],
+        hideout: [{ id: "med", name: "Medstation", levels: [{ level: 1, items: [["salewa", 1, false]] }, { level: 2, items: [["gpu", 1, false]] }] }],
+    };
+    const k = Logic.keepList(overview, { a: "active", c: "done" }, { objs: {}, hideout: { med: 1 } }, { rub: "₽" });
+    assert.deepEqual(k.get("salewa").reasons.map((r) => [r.what, r.n, r.fir, r.now]), [["Shortage", 3, true, true], ["Later quest", 5, false, false]]);
+    assert.deepEqual(k.get("gpu").reasons.map((r) => [r.what, r.now]), [["Medstation 2", true]], "a finished quest asks for nothing; the next level is now");
+    assert.equal(k.has("rub"), false, "money is never kept");
+    assert.equal(Logic.keepList(overview, { a: "active" }, { objs: { a1: 1 }, hideout: { med: 2 } }, {}).get("salewa").reasons.length, 1, "a ticked hand-in and a built level drop out");
+});

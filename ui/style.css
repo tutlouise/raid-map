@@ -530,3 +530,14 @@ body.overlay .lbl { opacity: 0.8; }
 .leaflet-tooltip.qtip b { display: block; color: var(--peach); font-size: 12.5px; }
 .leaflet-tooltip.qtip span { display: block; color: var(--sub1); }
 .leaflet-tooltip-top.qtip::before { border-top-color: var(--s0); }
+
+/* the price card of an item a quest or the hideout still takes */
+#priceCard { flex-wrap: wrap; border-color: var(--s1); }
+#priceCard.keep { border-color: var(--yellow); }
+#priceCard.keep.now { border-color: var(--red); box-shadow: 0 0 0 1px var(--red), 0 8px 24px rgba(0, 0, 0, 0.5); }
+#priceCard .keepbar { flex: 1 0 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding-bottom: 6px; border-bottom: 1px solid var(--s0); }
+#priceCard .keepbar > b { color: var(--crust); background: var(--yellow); border-radius: 4px; padding: 1px 7px; font-size: 12px; letter-spacing: 0.04em; text-transform: uppercase; }
+#priceCard.now .keepbar > b { background: var(--red); }
+#priceCard .keepbar span { color: var(--sub1); font-size: 12px; }
+#priceCard .keepbar span.now { color: var(--text); font-weight: 600; }
+#priceCard .keepbar i { font-style: normal; }

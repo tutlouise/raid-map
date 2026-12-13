@@ -127,6 +127,44 @@
         return { stops, total };
     }
 
+    // Everything still to hand in, so it isn't sold: id -> { reasons: [{ what, n, fir, now }] }.
+    // "now": a running quest or the next level of a hideout station; the rest of the quests not
+    // finished or failed, and the levels after, are for later. A list any of which will do
+    // counts its first item only. Money is left out.
+    function keepList(overview, states, st, money) {
+        const out = new Map();
+        const ticks = (st && st.objs) || {};
+        const add = (id, what, n, fir, now) => {
+            if (!id || (money && money[id])) return;
+            const e = out.get(id) || { id, reasons: [] };
+            const r = e.reasons.find((x) => x.what === what);
+            if (r) {
+                r.n = Math.max(r.n, n);
+                r.fir = r.fir || fir;
+            } else e.reasons.push({ what, n, fir: !!fir, now });
+            out.set(id, e);
+        };
+        for (const t of overview.tasks || []) {
+            const s = states[t.id];
+            if (s === "done" || s === "failed") continue;
+            for (const o of t.objectives) {
+                if (s === "active" && ticks[o.id]) continue;
+                if (!HAND_IN.has(o.type) || !(o.items || []).length || o.optional) continue;
+                add(o.items[0], t.name, o.count || 1, o.fir, s === "active");
+            }
+        }
+        const built = (st && st.hideout) || {};
+        for (const h of overview.hideout || []) {
+            const have = built[h.id] || 0;
+            for (const l of h.levels || []) {
+                if (l.level <= have) continue;
+                for (const [id, n, fir] of l.items || []) add(id, `${h.name} ${l.level}`, n, fir, l.level === have + 1);
+            }
+        }
+        for (const e of out.values()) e.reasons.sort((a, b) => b.now - a.now);
+        return out;
+    }
+
     // One quest's items, for its card: what to hand in (count, found in raid, any of a list), what
     // only has to be found, what to bring into the raid (to plant, mark or use) and its keys
     // (the quest's and the doors its objectives sit behind). Ticked objectives drop out.
@@ -222,7 +260,7 @@
         return Math.hypot(zone.p[0] - x, zone.p[2] - z) <= 6;
     }
 
-    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, questItems, nextTarget, route, logTime, raidClock, fixCurrent, clock, leadsTo };
+    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, keepList, questItems, nextTarget, route, logTime, raidClock, fixCurrent, clock, leadsTo };
     if (typeof module !== "undefined" && module.exports) module.exports = Logic;
     else root.Logic = Logic;
 })(typeof window !== "undefined" ? window : globalThis);

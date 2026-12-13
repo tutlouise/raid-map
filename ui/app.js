@@ -2236,6 +2236,16 @@ function onHotkey(name) {
 
 let prefsTimer = null;
 // Price check: the item a right-click in the game read, shown on this screen.
+// "Keep": the quests and hideout levels that still take this item, the running ones first.
+function keepHtml(keep) {
+    if (!keep) return "";
+    const rs = keep.reasons.slice(0, 4);
+    const more = keep.reasons.length - rs.length;
+    return `<div class="keepbar"><b>Keep</b>${rs
+        .map((r) => `<span class="${r.now ? "now" : ""}">${esc(r.what)}${r.n > 1 ? " × " + r.n.toLocaleString() : ""}${r.fir ? ' <i class="fir">FIR</i>' : ""}</span>`)
+        .join("")}${more > 0 ? `<span>+${more} more</span>` : ""}</div>`;
+}
+
 // The core read the screen around a right-click in the game and matched the item there.
 function onPriceRead(it) {
     if (OVERLAY || !it || !it.id) return;
@@ -2244,11 +2254,13 @@ function onPriceRead(it) {
     const slots = it.size ? (it.size[0] || 1) * (it.size[1] || 1) : 1;
     const tr = it.trader && it.trader[1] ? it.trader : null;
     const trader = tr ? it.traderName || (S.overview && (S.overview.traders[tr[0]] || {}).name) || "" : "";
-    const need = neededIds().get(id);
+    const keep = S.overview ? Logic.keepList(S.overview, trackedStates(), S.st, MONEY).get(id) : null;
     const box = $("#priceCard");
-    box.innerHTML = `<img src="${itemIcon(id)}" alt=""><div class="nn"><b>${esc(it.name)}</b><span>${flea ? `Flea <b>${rub(flea)}</b>${slots > 1 ? ` · ${rub(Math.round(flea / slots))}/slot` : ""}` : "No flea price"}</span>${
+    box.classList.toggle("keep", !!keep);
+    box.classList.toggle("now", !!(keep && keep.reasons.some((r) => r.now)));
+    box.innerHTML = `${keepHtml(keep)}<img src="${itemIcon(id)}" alt=""><div class="nn"><b>${esc(it.name)}</b><span>${flea ? `Flea <b>${rub(flea)}</b>${slots > 1 ? ` · ${rub(Math.round(flea / slots))}/slot` : ""}` : "No flea price"}</span>${
         tr ? `<span>${esc(trader)} <b>${rub(tr[1])}</b></span>` : ""
-    }${need ? `<em>${need}</em>` : ""}</div><button class="x" data-close="1">×</button>`;
+    }</div><button class="x" data-close="1">×</button>`;
     box.dataset.item = id;
     box.classList.remove("hidden");
     clearTimeout(S.priceTimer);

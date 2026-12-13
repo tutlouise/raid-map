@@ -500,9 +500,10 @@ fn uninstall() {
     if let (Some(dir), Ok(exe)) = (install_dir(), std::env::current_exe()) {
         if exe.parent().is_some_and(|p| same_dir(p, &dir)) {
             use std::os::windows::process::CommandExt;
+            let cmd = format!("timeout /t 2 /nobreak >nul & rmdir /s /q \"{}\"", dir.display());
             let _ = std::process::Command::new("cmd")
-                .args(["/c", "timeout /t 2 /nobreak >nul & rmdir /s /q"])
-                .arg(&dir)
+                .raw_arg("/c")
+                .raw_arg(&cmd)
                 .creation_flags(0x0800_0000)
                 .spawn();
         }
@@ -658,7 +659,10 @@ fn main() {
     let mut web_context = WebContext::new(Some(cache_dir().join(if dev { "webview-dev" } else { "webview" })));
     let webview = build_webview(&window, &mut web_context, store.clone(), proxy.clone(), Who::Main);
     let overlay_view = build_webview(&overlay, &mut web_context, store.clone(), proxy.clone(), Who::Overlay);
-    let mut overlay_shown = false;
+    let mut overlay_shown = !background && settings.overlay_shown.unwrap_or(false);
+    if overlay_shown {
+        overlay.set_visible(true);
+    }
     let (main_id, overlay_id): (WindowId, WindowId) = (window.id(), overlay.id());
 
     // hotkeys
@@ -881,6 +885,7 @@ fn main() {
                     overlay_shown = !overlay_shown;
                     overlay.set_visible(overlay_shown);
                     settings.overlay_shown = Some(overlay_shown);
+                    settings.save();
                     to_all("overlay", &json!({ "shown": overlay_shown, "locked": locked }));
                 }
                 Some("lock") => {
@@ -967,6 +972,7 @@ fn main() {
                         overlay_shown = msg["shown"].as_bool().unwrap_or(!overlay_shown);
                         overlay.set_visible(overlay_shown);
                         settings.overlay_shown = Some(overlay_shown);
+                        settings.save();
                         to_all("overlay", &json!({ "shown": overlay_shown, "locked": locked }));
                     }
                     "overlayAuto" => {

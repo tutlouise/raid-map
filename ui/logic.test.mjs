@@ -141,3 +141,52 @@ test("the keep list names every unfinished quest and hideout level that takes an
     assert.equal(k.has("rub"), false, "money is never kept");
     assert.equal(Logic.keepList(overview, { a: "active" }, { objs: { a1: 1 }, hideout: { med: 2 } }, {}).get("salewa").reasons.length, 1, "a ticked hand-in and a built level drop out");
 });
+
+test("keepList honours faction, raid bring items and quest keys", () => {
+    const overview = {
+        tasks: [
+            { id: "u", name: "USEC task", faction: "USEC", keys: [{ map: "m", keys: ["k1"] }], objectives: [{ id: "u1", type: "mark", markerItem: "ms2000" }] },
+            { id: "b", name: "BEAR task", faction: "BEAR", objectives: [{ id: "b1", type: "giveItem", items: ["bearItem"], count: 1 }] },
+        ],
+        hideout: [],
+    };
+    const k = Logic.keepList(overview, { u: "active" }, { objs: {} }, {}, { faction: "USEC" });
+    assert.equal(k.has("ms2000"), true);
+    assert.equal(k.has("k1"), true);
+    assert.equal(k.has("bearItem"), false);
+});
+
+test("route 2-opt shortens crossing paths and picks nearest extract", () => {
+    const m = (task, obj, x, z) => ({ task, obj, p: [x, 0, z] });
+    // greedy from (0,0) visits (0,10)->(10,10)->(10,0)->(2,0) = 10+10+10+8 = 38;
+    // uncrossed path (0,0)->(2,0)->(10,0)->(10,10)->(0,10) = 2+8+10+10 = 30
+    const marks = [m("a", "1", 0, 10), m("b", "2", 10, 10), m("c", "3", 10, 0), m("d", "4", 2, 0)];
+    const exits = [{ name: "Far", p: [100, 0, 100] }, { name: "Close", p: [-2, 0, 10] }];
+    const r = Logic.route(marks, [0, 0, 0], exits);
+    assert.ok(r.total <= 31, `expected shortened route <= 31, got ${r.total}`);
+    assert.equal(r.exit.name, "Close");
+});
+
+test("rankMaps ranks playable maps by open quest density and collects bring items", () => {
+    const overview = {
+        maps: [{ id: "m1", name: "Customs", key: "customs" }, { id: "m2", name: "Woods", key: "woods" }],
+        tasks: [
+            task("q1", { kappa: true, keys: [{ map: "m1", keys: ["dorm"] }], objectives: [{ id: "o1", type: "mark", markerItem: "ms2000", maps: ["m1"] }, { id: "o2", type: "visit", maps: ["m1"] }] }),
+            task("q2", { objectives: [{ id: "o3", type: "visit", maps: ["m2"] }] }),
+        ],
+    };
+    const ranked = Logic.rankMaps(overview, { q1: "active", q2: "active" }, { objs: {} }, {});
+    assert.equal(ranked[0].id, "m1");
+    assert.deepEqual(ranked[0].bring.sort(), ["dorm", "ms2000"]);
+    assert.equal(ranked[0].kappa, 1);
+});
+
+test("sellAdvice compares net flea against trader and ammoTiers scores classes 1..6", () => {
+    const a = Logic.sellAdvice(20000, 19500, 15000);
+    assert.equal(a.best, "trader");
+    assert.ok(a.fee > 0 && a.fleaNet < 20000);
+    const b = Logic.sellAdvice(120000, 20000, 30000);
+    assert.equal(b.best, "flea");
+    assert.deepEqual(Logic.ammoTiers(45), [3, 3, 3, 3, 2, 0]);
+    assert.deepEqual(Logic.ammoTiers(62), [3, 3, 3, 3, 3, 3]);
+});

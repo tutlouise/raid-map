@@ -34,6 +34,7 @@ fn is_fresh(path: &Path) -> bool {
 
 /// Cached copy if fresh, else the network (then the stale copy if the network fails).
 fn cached(cache: &Path, rel: &str, url: &str, refresh: bool) -> Result<Vec<u8>, String> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = cache.join(rel);
     if !refresh && is_fresh(&path) {
         if let Ok(b) = std::fs::read(&path) {
@@ -45,9 +46,10 @@ fn cached(cache: &Path, rel: &str, url: &str, refresh: bool) -> Result<Vec<u8>, 
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let tmp = path.with_extension("part");
-            if std::fs::write(&tmp, &bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!("{}.{}.part", std::process::id(), seq));
+            if std::fs::write(&tmp, &bytes).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
             }
             Ok(bytes)
         }
@@ -161,6 +163,34 @@ fn slim_items(v: &Value) -> Map<String, Value> {
                     let best = arr(&it["sellToTrader"]).filter(|s| s["priceRUB"].as_i64().is_some()).max_by_key(|s| s["priceRUB"].as_i64().unwrap_or(0));
                     if let Some(b) = best {
                         o.insert("trader".into(), json!([b["trader"], b["priceRUB"]]));
+                    }
+                    // compact combat/key stats already present in items.json (no extra fetch)
+                    if let Some(props) = it["properties"].as_object() {
+                        match props.get("propertiesType").and_then(Value::as_str).unwrap_or_default() {
+                            "ItemPropertiesAmmo" => {
+                                let dmg = props.get("damage").and_then(Value::as_i64).unwrap_or(0);
+                                let pen = props.get("penetrationPower").and_then(Value::as_i64).unwrap_or(0);
+                                let admg = props.get("armorDamage").and_then(Value::as_i64).unwrap_or(0);
+                                let proj = props.get("projectileCount").and_then(Value::as_i64).unwrap_or(1).max(1);
+                                let spd = props.get("initialSpeed").and_then(Value::as_i64).unwrap_or(0);
+                                if dmg > 0 || pen > 0 {
+                                    o.insert("ammo".into(), json!([dmg, pen, admg, proj, spd]));
+                                }
+                            }
+                            "ItemPropertiesArmor" | "ItemPropertiesHelmet" | "ItemPropertiesChestRig" | "ItemPropertiesArmorAttachment" => {
+                                let cls = props.get("class").and_then(Value::as_i64).unwrap_or(0);
+                                let dur = props.get("durability").and_then(Value::as_i64).unwrap_or(0);
+                                if cls > 0 {
+                                    o.insert("armor".into(), json!([cls, dur]));
+                                }
+                            }
+                            "ItemPropertiesKey" => {
+                                if let Some(uses) = props.get("uses").and_then(Value::as_i64).filter(|u| *u > 0) {
+                                    o.insert("uses".into(), json!(uses));
+                                }
+                            }
+                            _ => {}
+                        }
                     }
                     (id.clone(), Value::Object(o))
                 })
@@ -420,8 +450,10 @@ impl Data {
         let trader = it.map(|i| i["trader"].clone()).filter(|t| t.is_array());
         let trader_name = trader.as_ref().and_then(|t| t[0].as_str()).and_then(|tid| self.traders.get(tid)).map(|t| self.t(&t["name"]));
         json!({
-            "id": id, "name": name, "short": short, "avg": pos("avg24hPrice"), "low": pos("lastLowPrice"),
+            "id": id, "name": name, "short": short, "avg": pos("avg24hPrice"), "low": pos("lastLowPrice"), "base": pos("basePrice"),
             "size": it.map(|i| json!([i["width"], i["height"]])), "trader": trader, "traderName": trader_name,
+            "ammo": it.and_then(|i| i.get("ammo")).cloned(), "armor": it.and_then(|i| i.get("armor")).cloned(),
+            "uses": it.and_then(|i| i.get("uses")).cloned(),
         })
     }
 
@@ -643,6 +675,8 @@ impl Data {
             "avg": it.and_then(|i| i["avg24hPrice"].as_i64()), "low": it.and_then(|i| i["lastLowPrice"].as_i64()),
             "base": it.and_then(|i| i["basePrice"].as_i64()), "wiki": it.map(|i| i["wikiLink"].clone()), "trader": it.map(|i| i["trader"].clone()),
             "size": it.map(|i| json!([i["width"], i["height"]])), "types": it.map(|i| i["types"].clone()),
+            "ammo": it.and_then(|i| i.get("ammo")).cloned(), "armor": it.and_then(|i| i.get("armor")).cloned(),
+            "uses": it.and_then(|i| i.get("uses")).cloned(),
             "quests": quests, "rewards": rewards, "hideout": hideout, "opens": opens, "loose": loose,
         })
     }
@@ -903,5 +937,18 @@ mod tests {
         let s = Store::new(std::env::temp_dir());
         assert!(s.svg("../secret.svg").is_err());
         assert!(s.svg("Customs.png").is_err());
+    }
+
+    #[test]
+    fn slim_items_extracts_ammo_armor_and_key_uses() {
+        let items = json!({
+            "a1": { "width": 1, "height": 1, "basePrice": 400, "avg24hPrice": 1200, "properties": { "propertiesType": "ItemPropertiesAmmo", "damage": 44, "penetrationPower": 53, "armorDamage": 52, "projectileCount": 1, "initialSpeed": 910 } },
+            "ar1": { "width": 3, "height": 3, "basePrice": 80000, "properties": { "propertiesType": "ItemPropertiesArmor", "class": 6, "durability": 510 } },
+            "k1": { "width": 1, "height": 1, "basePrice": 50000, "properties": { "propertiesType": "ItemPropertiesKey", "uses": 40 } }
+        });
+        let slim = slim_items(&items);
+        assert_eq!(slim["a1"]["ammo"], json!([44, 53, 52, 1, 910]));
+        assert_eq!(slim["ar1"]["armor"], json!([6, 510]));
+        assert_eq!(slim["k1"]["uses"], json!(40));
     }
 }

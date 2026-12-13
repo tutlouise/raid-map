@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.15.0 (2026-12-13)
+
+- Next raid planner at the top of Quests: ranks playable maps by active and tracked quest density,
+  Kappa weight and bring items (keys, markers, plant items), with one-click map switching.
+- Price check and Items detail now show ammo ballistics (damage, penetration, armor damage and a
+  Class 1-6 penetration bar), armor class and durability, key uses, estimated net Flea profit
+  after listing fee vs best trader price, and a live stash counter with `+1` on the Keep bar.
+- Raid plan routes now run 2-opt optimization to cut backtracking and extend a dashed green leg to
+  the nearest open PMC extract.
+- Fixed quest menu Track / Untrack / Show on map erasing manual quest states instead of running
+  their action; fixed PvP/PvE profile switching corrupting stash counts and ticks; fixed non-quest
+  map key prices showing empty; fixed Tasks screen OCR unticking completed objectives; fixed
+  end-of-raid position expiry, trader quest badges, cleared valuable spots, tracked quests in Still
+  needed, log JSON recovery, concurrent cache writes, Windows uninstall path quoting, overlay
+  visibility persistence, and keyboard navigation (`1`-`5` tabs, `[`/`]` floors, `Esc` dismiss).
+- Tightened Settings labels and empty states; centered toasts over the map; added inline map-jump
+  buttons on quest cards without losing your current map when expanding details.
+
 ## 0.14.0 (2026-12-12)
 
 - Keep warning on the price card: an item any unfinished quest or unbuilt hideout level still

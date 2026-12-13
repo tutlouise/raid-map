@@ -96,10 +96,10 @@
         return order[(i + 1) % order.length];
     }
 
-    // The order to do a map's open objectives in: from where you stand, always the nearest next
-    // (each objective once, at whichever of its marks is closest then). Returns the stops with the
-    // leg to each and the total walk.
-    function route(marks, from) {
+    // The order to do a map's open objectives in: from where you stand, nearest next, refined with
+    // 2-opt to eliminate backtracking. When open extracts are passed, also picks the nearest exit
+    // from the final stop. Returns { stops, total, exit }.
+    function route(marks, from, extracts) {
         const left = new Map();
         for (const m of marks) {
             const k = `${m.task}|${m.obj}`;
@@ -109,7 +109,6 @@
         const flat = (a, b) => Math.hypot(a[0] - b[0], a[2] - b[2]);
         let at = from;
         const stops = [];
-        let total = 0;
         while (left.size) {
             let best = null;
             for (const [k, ms] of left) {
@@ -120,18 +119,56 @@
                 if (!at) break;
             }
             left.delete(best.k);
-            stops.push(Object.assign({}, best.m, { leg: at ? best.d : null }));
-            total += best.d;
+            stops.push(Object.assign({}, best.m));
             at = best.m.p;
         }
-        return { stops, total };
+        // 2-opt refinement removes path crossings without moving the start point
+        if (from && stops.length >= 3 && stops.length <= 40) {
+            let improved = true;
+            while (improved) {
+                improved = false;
+                for (let i = 0; i < stops.length - 1; i++) {
+                    const a = i === 0 ? from : stops[i - 1].p;
+                    for (let j = i + 1; j < stops.length; j++) {
+                        const b = stops[i].p;
+                        const c = stops[j].p;
+                        const d = j + 1 < stops.length ? stops[j + 1].p : null;
+                        const cur = flat(a, b) + (d ? flat(c, d) : 0);
+                        const alt = flat(a, c) + (d ? flat(b, d) : 0);
+                        if (alt + 1e-3 < cur) {
+                            for (let l = i, r = j; l < r; l++, r--) {
+                                const tmp = stops[l];
+                                stops[l] = stops[r];
+                                stops[r] = tmp;
+                            }
+                            improved = true;
+                        }
+                    }
+                }
+            }
+        }
+        let total = 0;
+        let cur = from;
+        for (const s of stops) {
+            s.leg = cur ? flat(cur, s.p) : null;
+            if (s.leg !== null) total += s.leg;
+            cur = s.p;
+        }
+        let exit = null;
+        if (extracts && extracts.length && stops.length) {
+            const last = stops[stops.length - 1].p;
+            for (const ex of extracts) {
+                const d = flat(last, ex.p);
+                if (!exit || d < exit.leg) exit = { name: ex.name, p: ex.p, leg: d };
+            }
+        }
+        return { stops, total, exit };
     }
 
-    // Everything still to hand in, so it isn't sold: id -> { reasons: [{ what, n, fir, now }] }.
-    // "now": a running quest or the next level of a hideout station; the rest of the quests not
-    // finished or failed, and the levels after, are for later. A list any of which will do
-    // counts its first item only. Money is left out.
-    function keepList(overview, states, st, money) {
+    // Everything still to keep (hand-ins, raid items, quest keys and hideout levels):
+    // id -> { id, reasons: [{ what, n, fir, now }] }.
+    // "now": a running/tracked quest or the next level of a hideout station.
+    function keepList(overview, states, st, money, prefs) {
         const out = new Map();
         const ticks = (st && st.objs) || {};
         const add = (id, what, n, fir, now) => {
@@ -140,18 +177,29 @@
             const r = e.reasons.find((x) => x.what === what);
             if (r) {
                 r.n = Math.max(r.n, n);
-                r.fir = r.fir || fir;
-            } else e.reasons.push({ what, n, fir: !!fir, now });
+                r.fir = r.fir || !!fir;
+                r.now = r.now || !!now;
+            } else e.reasons.push({ what, n, fir: !!fir, now: !!now });
             out.set(id, e);
         };
         for (const t of overview.tasks || []) {
             const s = states[t.id];
             if (s === "done" || s === "failed") continue;
-            for (const o of t.objectives) {
-                if (s === "active" && ticks[o.id]) continue;
-                if (!HAND_IN.has(o.type) || !(o.items || []).length || o.optional) continue;
-                add(o.items[0], t.name, o.count || 1, o.fir, s === "active");
+            if (prefs && !factionOk(t, prefs)) continue;
+            const now = s === "active";
+            for (const o of t.objectives || []) {
+                if (now && ticks[o.id]) continue;
+                if (o.optional) continue;
+                if (HAND_IN.has(o.type) && (o.items || []).length) {
+                    const list = o.items.length <= 4 ? o.items : [o.items[0]];
+                    for (const id of list) add(id, t.name, o.count || 1, o.fir, now);
+                } else if (BRING.has(o.type)) {
+                    const id = o.markerItem || (o.items && o.items[0]);
+                    add(id, t.name, o.type === "plantItem" ? o.count || 1 : 1, false, now);
+                }
+                for (const k of (o.cond && o.cond.keys) || []) add(k, t.name, 1, false, now);
             }
+            for (const k of t.keys || []) for (const id of k.keys || []) add(id, t.name, 1, false, now);
         }
         const built = (st && st.hideout) || {};
         for (const h of overview.hideout || []) {
@@ -163,6 +211,83 @@
         }
         for (const e of out.values()) e.reasons.sort((a, b) => b.now - a.now);
         return out;
+    }
+
+    // Ranks playable maps by open active/tracked quest density and lists what to bring into each.
+    function rankMaps(overview, states, st, prefs) {
+        const ticks = (st && st.objs) || {};
+        const byMap = new Map();
+        for (const m of overview.maps || []) {
+            if (!m.key) continue;
+            byMap.set(m.id, { id: m.id, name: m.name, quests: new Set(), kappa: 0, objs: 0, bring: new Set() });
+        }
+        for (const t of overview.tasks || []) {
+            if (states[t.id] !== "active") continue;
+            if (prefs && !factionOk(t, prefs)) continue;
+            const touched = new Set();
+            for (const o of openObjectives(t, ticks)) {
+                if (o.optional) continue;
+                for (const mid of o.maps || []) {
+                    const b = byMap.get(mid);
+                    if (!b) continue;
+                    b.objs += 1;
+                    if (!b.quests.has(t.id)) {
+                        b.quests.add(t.id);
+                        if (t.kappa) b.kappa += 1;
+                    }
+                    touched.add(mid);
+                    if (BRING.has(o.type)) {
+                        const id = o.markerItem || (o.items && o.items[0]);
+                        if (id) b.bring.add(id);
+                    }
+                    for (const k of (o.cond && o.cond.keys) || []) b.bring.add(k);
+                }
+            }
+            for (const k of t.keys || []) {
+                if (touched.has(k.map) && byMap.has(k.map)) {
+                    for (const id of k.keys || []) byMap.get(k.map).bring.add(id);
+                }
+            }
+        }
+        return [...byMap.values()]
+            .filter((b) => b.quests.size > 0)
+            .map((b) => ({
+                id: b.id, name: b.name, quests: b.quests.size, objs: b.objs, kappa: b.kappa,
+                bring: [...b.bring], score: b.quests.size * 10 + b.objs * 3 + b.kappa * 4,
+            }))
+            .sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+    }
+
+    // Tarkov Flea fee estimate vs best trader price: tells you whether to list or sell to trader.
+    function sellAdvice(flea, traderPrice, basePrice) {
+        const f = flea > 0 ? flea : 0;
+        const tr = traderPrice > 0 ? traderPrice : 0;
+        if (!f && !tr) return null;
+        let fee = 0;
+        let fleaNet = 0;
+        if (f > 0) {
+            const p0 = Math.max(1, basePrice || tr || f);
+            const ratio = Math.log10(f / p0);
+            const po = f >= p0 ? Math.pow(ratio, 1.08) : Math.pow(Math.abs(ratio), 1.0);
+            const pr = f < p0 ? Math.pow(Math.abs(ratio), 1.08) : Math.pow(ratio, 1.0);
+            const raw = Math.round(p0 * 0.05 * Math.pow(4, po) + f * 0.05 * Math.pow(4, pr));
+            fee = Number.isFinite(raw) ? Math.max(0, Math.min(f, raw)) : Math.round(f * 0.05);
+            fleaNet = Math.max(0, f - fee);
+        }
+        const best = tr > 0 && tr >= fleaNet ? "trader" : f > 0 ? "flea" : "trader";
+        return { fee, fleaNet, best, delta: Math.abs(fleaNet - tr) };
+    }
+
+    // Penetration tier per armor class 1..6: 3 instant, 2 high, 1 medium, 0 low/blunt.
+    function ammoTiers(pen) {
+        const p = Number(pen) || 0;
+        return [1, 2, 3, 4, 5, 6].map((cls) => {
+            const need = cls * 10;
+            if (p >= need) return 3;
+            if (p >= need - 5) return 2;
+            if (p >= need - 12) return 1;
+            return 0;
+        });
     }
 
     // One quest's items, for its card: what to hand in (count, found in raid, any of a list), what
@@ -260,7 +385,7 @@
         return Math.hypot(zone.p[0] - x, zone.p[2] - z) <= 6;
     }
 
-    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, keepList, questItems, nextTarget, route, logTime, raidClock, fixCurrent, clock, leadsTo };
+    const Logic = { inferProfile, visited, factionOk, levelOk, unlocked, available, openObjectives, needed, keepList, questItems, nextTarget, route, rankMaps, sellAdvice, ammoTiers, logTime, raidClock, fixCurrent, clock, leadsTo };
     if (typeof module !== "undefined" && module.exports) module.exports = Logic;
     else root.Logic = Logic;
 })(typeof window !== "undefined" ? window : globalThis);

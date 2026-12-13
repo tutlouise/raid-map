@@ -83,7 +83,7 @@ const DEFAULT_PREFS = {
     level: null, faction: "Auto", lang: "en", autoTarget: true, lootMin: 0, containerTypes: [], spoilers: true, summary: true, flags: { kappa: false, lightkeeper: false, hereOnly: false }, sort: "status",
 };
 
-const blankState = () => ({ objs: {}, prog: {}, cleared: {}, pins: {}, hideout: {}, have: {}, tracked: {}, target: null });
+const blankState = () => ({ objs: {}, prog: {}, cleared: {}, pins: {}, hideout: {}, have: {}, tracked: {}, settled: {}, target: null });
 
 const S = {
     overview: null, mode: "regular", mapId: null, data: null, def: null, map: null,
@@ -93,6 +93,7 @@ const S = {
     allState: { regular: blankState(), pve: blankState() }, st: blankState(),
     floor: "auto", selTask: null, itemQuery: "", itemPick: null, status: {}, gameMap: null, gameMapLive: false,
     raid: { state: "menu" }, overlay: { shown: false, locked: true }, journey: null, item: null,
+    mapSeq: 0, itemSeq: 0, lastPrice: null,
 };
 
 /* ---------- messages from the app ---------- */
@@ -149,6 +150,7 @@ function onInit(d) {
         $("#questRead").checked = d.questRead !== false;
     }
     applyPrefsToUI();
+    updateOverlayEditHint();
     onOverlay(S.overlay);
     loadOverview();
 }
@@ -171,14 +173,20 @@ function onQuests(d) {
 // A quest just finished: its hand-ins left your stash, its ticks and counts are history.
 function finishedNow(before) {
     let changed = false;
+    S.st.settled = S.st.settled || {};
     for (const t of S.overview.tasks) {
         if (S.quests.states[t.id] !== "done" || before[t.id] === "done") continue;
-        for (const o of t.objectives) {
-            if (o.type === "giveItem" && (o.items || []).length === 1 && S.st.have[o.items[0]]) {
-                const left = S.st.have[o.items[0]] - (o.count || 1);
-                if (left > 0) S.st.have[o.items[0]] = left;
-                else delete S.st.have[o.items[0]];
+        if (!S.st.settled[t.id]) {
+            S.st.settled[t.id] = 1;
+            for (const o of t.objectives) {
+                if (o.type === "giveItem" && (o.items || []).length === 1 && S.st.have[o.items[0]]) {
+                    const left = S.st.have[o.items[0]] - (o.count || 1);
+                    if (left > 0) S.st.have[o.items[0]] = left;
+                    else delete S.st.have[o.items[0]];
+                }
             }
+        }
+        for (const o of t.objectives) {
             delete S.st.objs[o.id];
             delete S.st.prog[o.id];
         }
@@ -204,6 +212,8 @@ function refreshQuestViews() {
     renderTarget();
     if (OVERLAY) renderOverlayList();
     else {
+        renderTraders();
+        renderNextRaid();
         renderNeeded();
         buildMapPicker();
         if (S.prefs.tab === "journal") renderJournal();
@@ -238,10 +248,17 @@ function onUiPush(ui) {
 
 function setMode(mode) {
     if (!mode || mode === S.mode) return;
+    if (stateTimer) {
+        clearTimeout(stateTimer);
+        stateTimer = null;
+        send({ cmd: "saveState", mode: S.mode, state: S.st });
+    }
     S.allState[S.mode] = S.st;
     S.mode = mode;
     S.st = S.allState[mode] || blankState();
-    toast(mode === "pve" ? "PvE profile" : "PvP profile");
+    S.questsSeen = false;
+    S.quests = { states: {}, manual: {} };
+    toast(mode === "pve" ? "PvE" : "PvP");
     loadOverview();
 }
 
@@ -322,6 +339,7 @@ async function selectMap(id, quiet) {
     S.selTask = null;
     buildMap();
     renderQuests();
+    renderNextRaid();
     renderLayers();
     runItemSearch();
     renderStatus();
@@ -411,6 +429,8 @@ function onRaid(d) {
     resetClearedForRaid();
     renderStatus();
     if (was && !fixHere()) {
+        drawPlayer();
+        renderFloors();
         renderDistances();
         drawRoute();
     }
@@ -558,7 +578,11 @@ function styleDot(ref) {
 
 function restyleDots() {
     for (const ref of S.dots.values()) styleDot(ref);
-    if (!OVERLAY) renderClearedCount();
+    if (S.map && S.data) drawValuables();
+    if (!OVERLAY) {
+        renderClearedCount();
+        renderValuables();
+    }
 }
 
 function toggleCleared(key) {
@@ -621,6 +645,7 @@ function buildMap() {
     map.fitBounds(bounds);
 
     const useSvg = def.svgPath && (S.prefs.style !== "tile" || !def.tilePath);
+    const seq = ++S.mapSeq;
     if (useSvg) {
         const svgEl = document.createElementNS("http://www.w3.org/2000/svg", "svg");
         svgEl.setAttribute("xmlns", "http://www.w3.org/2000/svg");
@@ -629,6 +654,7 @@ function buildMap() {
         fetch(`/svg/${def.svgPath.split("/").pop()}`)
             .then((r) => (r.ok ? r.text() : Promise.reject(new Error(r.status))))
             .then((text) => {
+                if (S.mapSeq !== seq || S.map !== map) return;
                 svgEl.innerHTML = text;
                 const inner = svgEl.children[0];
                 if (!inner) return;
@@ -637,7 +663,7 @@ function buildMap() {
                 for (const g of S.svgGroups) g.isBase = g.id === def.svgLayer || g.dataset.keepWithGroup === def.svgLayer;
                 applyFloor();
             })
-            .catch(() => toast("Map picture didn't load"));
+            .catch(() => S.mapSeq === seq && toast("Map picture didn't load"));
     } else if (def.tilePath) {
         S.base = L.tileLayer(def.tilePath, {
             tileSize: def.tileSize || 256, bounds, maxNativeZoom: def.maxZoom, maxZoom: def.maxZoom + 1.5, noWrap: true,
@@ -680,8 +706,8 @@ function itemShort(id) {
     const n = (S.data && S.data.items[id]) || (S.overview && S.overview.items[id]);
     return n ? n[1] : "";
 }
-const itemPrice = (id) => (S.overview && S.overview.items[id] ? S.overview.items[id][2] : null);
-const rub = (n) => (n == null ? "" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M ₽` : n >= 1e3 ? `${Math.round(n / 1e3)}k ₽` : `${n} ₽`);
+const itemPrice = (id) => (S.overview && S.overview.items[id] && S.overview.items[id][2] != null ? S.overview.items[id][2] : S.data && S.data.items[id] ? S.data.items[id][2] : null);
+const rub = (n) => (n == null ? "" : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M ₽` : n >= 1e4 ? `${Math.round(n / 1e3)}k ₽` : `${n.toLocaleString()} ₽`);
 
 function itemTile(id, match) {
     const v = itemValue(id);
@@ -1004,6 +1030,7 @@ function newPin(e) {
 function drawPins() {
     if (!S.groups.pins) return;
     S.groups.pins.clearLayers();
+    S.dimmables = S.dimmables.filter((r) => !r.pin);
     (S.st.pins[S.mapId] || []).forEach((pin, i) => {
         const pop = () => {
             const div = el(`<div class="pop"><h4>${esc(pin.note || "Pin")}</h4><div class="acts"><button data-a="target">Target</button><button data-a="del">Delete</button></div></div>`);
@@ -1019,7 +1046,8 @@ function drawPins() {
             });
             return div;
         };
-        addMarker(S.groups.pins, pin.p, "pin", "pin", 22, pop);
+        const m = addMarker(S.groups.pins, pin.p, "pin", "pin", 22, pop);
+        m._dimRef.pin = true;
     });
     if (!OVERLAY) renderLayers();
 }
@@ -1226,17 +1254,17 @@ function questPopup(t, o, q) {
     const st = taskState(t.id);
     const tr = traderOf(t);
     const ticked = !!S.st.objs[o.id];
+    const tracked = isTracked(t.id);
     const item = q.item ? `<div class="key" style="margin:6px 0"><img src="${itemIcon(q.item)}" alt=""><b>${esc(itemName(q.item))}</b></div>` : "";
     const div = el(`<div class="pop"><h4>${esc(t.name)}</h4><div class="sub">${esc(tr.name)}${st ? " · " + st : ""}${rewardsLine(t) ? " · " + esc(rewardsLine(t)) : ""}</div>${item}<div>${esc(o.text || "")}</div>
-      <div class="acts"><button data-a="target">Target</button>${st === "active" ? `<button data-a="tick">${ticked ? "Not done" : "Objective done"}</button>` : ""}${
-          st === "done" ? "" : '<button data-a="done">Quest done</button>'
-      }${st === "active" || st === "done" ? "" : '<button data-a="active">Active</button>'}${t.wiki ? '<button data-a="wiki">Wiki</button>' : ""}</div></div>`);
+      <div class="acts"><button data-a="target">Target</button>${st === "active" || tracked ? `<button data-a="tick">${ticked ? "Not done" : "Objective done"}</button>` : ""}${
+          st !== "done" && st !== "failed" ? `<button data-a="${tracked ? "untrack" : "track"}">${tracked ? "Untrack" : "Track"}</button>` : ""
+      }${st === "done" ? "" : '<button data-a="done">Quest done</button>'}${st === "active" || st === "done" ? "" : '<button data-a="active">Active</button>'}${t.wiki ? '<button data-a="wiki">Wiki</button>' : ""}</div></div>`);
     div.addEventListener("click", (ev) => {
         const a = ev.target.dataset.a;
         if (!a) return;
         if (a === "wiki") send({ cmd: "open", url: t.wiki });
-        else if (a === "track" || a === "untrack") toggleTrack(id);
-        else if (a === "map") showQuestMap(id);
+        else if (a === "track" || a === "untrack") toggleTrack(t.id);
         else if (a === "target") setTarget({ map: S.mapId, p: q.p, label: t.name, task: t.id, obj: o.id });
         else if (a === "tick") tickObjective(o.id);
         else setQuest(t.id, a);
@@ -1263,7 +1291,6 @@ function onProgressRead(list) {
             else delete S.st.prog[o.id];
         }
         if (done) S.st.objs[o.id] = 1;
-        else if (n !== null) delete S.st.objs[o.id];
         names.push(n !== null ? `${t.name} ${n}/${o.count}` : `Done: ${o.text}`);
     }
     if (!names.length) return;
@@ -1295,6 +1322,7 @@ function setQuest(id, state) {
 }
 
 function renderTraders() {
+    if (OVERLAY || !S.overview) return;
     const box = $("#traderChips");
     const used = new Set(S.overview.tasks.map((t) => t.trader));
     const traders = Object.entries(S.overview.traders).filter(([id]) => used.has(id));
@@ -1302,9 +1330,34 @@ function renderTraders() {
         .map(([id, t]) => {
             const on = S.prefs.traders.includes(id);
             const n = S.overview.tasks.filter((q) => q.trader === id && taskState(q.id) === "active").length;
-            return `<button data-id="${id}" class="${on ? "on" : S.prefs.traders.length ? "dim" : ""}" aria-label="${esc(t.name)}"><img src="${esc(t.image || "")}" alt="">${on ? `<span>${esc(t.name)}</span>` : ""}${n ? `<i>${n}</i>` : ""}</button>`;
+            return `<button data-id="${id}" class="${on ? "on" : S.prefs.traders.length ? "dim" : ""}" aria-label="${esc(t.name)}" title="${esc(t.name)}${n ? ` (${n} active)` : ""}"><img src="${esc(t.image || "")}" alt="">${on ? `<span>${esc(t.name)}</span>` : ""}${n ? `<i>${n}</i>` : ""}</button>`;
         })
         .join("");
+}
+
+function renderNextRaid() {
+    const box = $("#nextRaid");
+    if (!box || OVERLAY || !S.overview) return;
+    if (S.prefs.questFilter !== "active" && S.prefs.questFilter !== "tracked") {
+        box.innerHTML = "";
+        return;
+    }
+    const ranked = Logic.rankMaps(S.overview, trackedStates(), S.st, profile()).slice(0, 3);
+    if (!ranked.length) {
+        box.innerHTML = "";
+        return;
+    }
+    box.innerHTML = `<div class="nr-card"><div class="nr-head"><span>Next raid</span><span>${ranked[0].quests} quest${ranked[0].quests === 1 ? "" : "s"}</span></div>${ranked
+        .map((m) => {
+            const bring = m.bring
+                .slice(0, 5)
+                .map((id) => `<img src="${itemIcon(id)}" alt="" title="${esc(itemName(id))}">`)
+                .join("");
+            return `<div class="nr-row ${m.id === S.mapId ? "here" : ""}" data-go-map="${m.id}"><span class="nr-name">${esc(m.name)}</span>${
+                bring ? `<span class="nr-bring">${bring}</span>` : ""
+            }<span class="nr-meta"><b>${m.quests}Q</b> · ${m.objs} obj${m.kappa ? ` · K${m.kappa}` : ""}</span></div>`;
+        })
+        .join("")}</div>`;
 }
 
 function nearestMark(taskId, objId) {
@@ -1342,7 +1395,7 @@ function renderQuests() {
     const list = $("#questList");
     if (!tasks.length) {
         const f = S.prefs.questFilter;
-        list.innerHTML = `<div class="empty">${f === "active" ? "No active quests.<br>They appear when the game logs them starting, or set one with ⋯ in All." : "Nothing matches."}</div>`;
+        list.innerHTML = `<div class="empty">${f === "active" ? "No active quests" : f === "tracked" ? "No tracked quests" : "No matches"}</div>`;
         return;
     }
     const rank = { active: 0, null: 1, done: 2, failed: 3 };
@@ -1456,9 +1509,11 @@ function questCard(t, onMap) {
         if (maps.length) body = `<div class="obj away"><span>${esc(maps.join(", "))}</span></div>`;
     }
     if (sel) body += questDetail(t);
-    const star = st === "done" || st === "failed" ? "" : `<button class="star ${tracked ? "on" : ""}" data-track="${t.id}">${tracked ? "★" : "☆"}</button>`;
+    const star = st === "done" || st === "failed" ? "" : `<button class="star ${tracked ? "on" : ""}" data-track="${t.id}" title="${tracked ? "Stop tracking" : "Track quest"}">${tracked ? "★" : "☆"}</button>`;
+    const hasMap = t.objectives.some((o) => (o.maps || []).length);
+    const jump = hasMap ? `<button class="qjump" data-qmap="${t.id}" title="Show on map">↗</button>` : "";
     return `<div class="quest ${sel ? "sel" : ""} ${st || ""} ${tracked ? "tracked" : ""}" data-id="${t.id}">
-      <div class="top"><img src="${esc(tr.image || "")}" alt=""><div class="name">${esc(t.name)}<small class="${levelClass(t)}">${esc(tags)}</small></div>${pill}${star}<button class="more" data-menu="${t.id}">⋯</button></div>${body}</div>`;
+      <div class="top"><img src="${esc(tr.image || "")}" alt=""><div class="name">${esc(t.name)}<small class="${levelClass(t)}">${esc(tags)}</small></div>${pill}${jump}${star}<button class="more" data-menu="${t.id}" title="Actions">⋯</button></div>${body}</div>`;
 }
 
 // Like Questie's level colours: red above your level, yellow at it, grey far below.
@@ -1497,10 +1552,6 @@ function questDetail(t) {
     }
     const lv = (t.traderRequirements || []).filter((r) => r.requirementType === "level" || r.requirementType === "loyaltyLevel");
     if (lv.length) out.push(`<div class="dl">${lv.map((r) => `${esc((S.overview.traders[r.trader] || {}).name || "")} LL${r.value}`).join(" · ")}</div>`);
-    const keys = (t.keys || []).flatMap((k) => k.keys || []);
-    if (keys.length) {
-        out.push(`<div class="dh">Keys</div><div class="chips">${[...new Set(keys)].map((id) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${esc(itemShort(id) || itemName(id))}</button>`).join("")}</div>`);
-    }
     const r = t.rewards || {};
     const line = rewardsLine(t);
     const items = (r.items || []).map(([id, n]) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${n > 1 ? n.toLocaleString() + " " : ""}${esc(itemShort(id))}</button>`).join("");
@@ -1522,7 +1573,8 @@ function selectTask(id, keep) {
     drawQuestMarks();
     renderQuests();
     if (S.selTask) {
-        showQuestMap(id);
+        const t = S.taskById[id];
+        if (t && onMapTask(t)) flyToMarks((q) => q.task === id);
         const card = $(`.quest[data-id="${id}"]`);
         if (card) card.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
@@ -1562,6 +1614,8 @@ function openMenu(id, x, y) {
         const a = ev.target.dataset.a;
         if (!a) return;
         if (a === "wiki") send({ cmd: "open", url: t.wiki });
+        else if (a === "track" || a === "untrack") toggleTrack(id);
+        else if (a === "map") showQuestMap(id);
         else setQuest(id, a === "reset" ? null : a);
         closeMenu();
     });
@@ -1588,10 +1642,11 @@ function playerIcon(rot, old) {
 }
 
 function nearestExtracts() {
-    if (!S.fix || !S.data) return "";
+    const f = fixHere();
+    if (!f || !S.data) return "";
     const list = S.data.extracts
         .filter((e) => e.faction !== "scav")
-        .map((e) => ({ e, d: Geo.dist(e.p, S.fix.p) }))
+        .map((e) => ({ e, d: Geo.dist(e.p, f.p) }))
         .sort((a, b) => a.d - b.d)
         .slice(0, 3);
     return list.map(({ e, d }) => `<div>${esc(e.name)} · ${Math.round(d)} m</div>`).join("");
@@ -1602,16 +1657,17 @@ function drawPlayer() {
     const g = S.groups.playerLayer;
     g.clearLayers();
     S.player = null;
-    if (!S.fix || !onGameMapNow()) return;
-    const raid = S.trail.filter((f) => f.at >= S.fix.at - 45 * 60 * 1000);
+    const f = fixHere();
+    if (!f) return;
+    const raid = S.trail.filter((pt) => pt.at >= f.at - 45 * 60 * 1000);
     if (raid.length > 1) {
-        L.polyline(raid.map((f) => Geo.pos(f.p)), { color: "#cba6f7", weight: 2.5, opacity: 0.55, dashArray: "2 7", lineCap: "round", pane: "player", interactive: false }).addTo(g);
-        for (const f of raid.slice(0, -1)) L.circleMarker(Geo.pos(f.p), { radius: 3, color: "#cba6f7", weight: 0, fillOpacity: 0.55, pane: "player", interactive: false }).addTo(g);
+        L.polyline(raid.map((pt) => Geo.pos(pt.p)), { color: "#cba6f7", weight: 2.5, opacity: 0.55, dashArray: "2 7", lineCap: "round", pane: "player", interactive: false }).addTo(g);
+        for (const pt of raid.slice(0, -1)) L.circleMarker(Geo.pos(pt.p), { radius: 3, color: "#cba6f7", weight: 0, fillOpacity: 0.55, pane: "player", interactive: false }).addTo(g);
     }
-    const rot = S.fix.yaw === null || S.fix.yaw === undefined ? null : Geo.rotationFor(S.def, S.fix.yaw);
-    const old = Date.now() - S.fix.at > 10 * 60 * 1000;
-    S.player = L.marker(Geo.pos(S.fix.p), { icon: playerIcon(rot, old), pane: "player", keyboard: false, zIndexOffset: 1000 });
-    if (!OVERLAY) S.player.bindPopup(() => `<div class="pop"><h4>You</h4><div class="sub">Height ${S.fix.p[1].toFixed(1)} m${floorName() ? " · " + esc(floorName()) : ""}</div>${nearestExtracts()}</div>`);
+    const rot = f.yaw === null || f.yaw === undefined ? null : Geo.rotationFor(S.def, f.yaw);
+    const old = Date.now() - f.at > 10 * 60 * 1000;
+    S.player = L.marker(Geo.pos(f.p), { icon: playerIcon(rot, old), pane: "player", keyboard: false, zIndexOffset: 1000 });
+    if (!OVERLAY) S.player.bindPopup(() => `<div class="pop"><h4>You</h4><div class="sub">Height ${f.p[1].toFixed(1)} m${floorName() ? " · " + esc(floorName()) : ""}</div>${nearestExtracts()}</div>`);
     S.player.addTo(g);
 }
 
@@ -1631,7 +1687,8 @@ function renderFloors() {
         box.innerHTML = "";
         return;
     }
-    const here = S.fix && S.gameMap === S.mapId ? Geo.floorOf(S.def, S.fix.p[0], S.fix.p[1], S.fix.p[2]) : undefined;
+    const f = fixHere();
+    const here = f ? Geo.floorOf(S.def, f.p[0], f.p[1], f.p[2]) : undefined;
     const btn = (key, label, isHere) => `<button data-floor="${esc(key)}" class="${key === "auto" ? "auto " : ""}${S.floor === key ? "on" : ""}">${esc(label)}${isHere ? '<span class="here">●</span>' : ""}</button>`;
     box.innerHTML = btn("auto", "Auto", false) + btn("ground", "Ground", here === null) + layers.map((l) => btn(l.name, l.name, here === l.name)).join("");
 }
@@ -1789,27 +1846,34 @@ function renderBosses() {
         : "";
 }
 
-// The raid plan: this map's open objectives in walking order from where you are.
+// The raid plan: this map's open objectives in 2-opt walking order from where you are, plus
+// the nearest open PMC extract after the final stop.
 function raidPlan() {
-    if (!S.data) return { stops: [], total: 0 };
+    if (!S.data) return { stops: [], total: 0, exit: null };
     const f = fixHere();
     const required = openMarks().filter((q) => {
         const t = S.taskById[q.task];
         const o = t && t.objectives.find((x) => x.id === q.obj);
         return o && !o.optional;
     });
-    return Logic.route(required, f ? f.p : null);
+    const openExits = S.data.extracts.filter((e) => e.faction !== "scav" && !extractNeeds(e).length);
+    const exits = openExits.length ? openExits : S.data.extracts.filter((e) => e.faction !== "scav");
+    return Logic.route(required, f ? f.p : null, exits);
 }
 
 function drawRoute() {
     const g = S.groups && S.groups.route;
     if (!g) return;
     g.clearLayers();
-    const { stops } = raidPlan();
+    const { stops, exit } = raidPlan();
     if (!stops.length) return;
     const f = fixHere();
     const pts = (f ? [f.p] : []).concat(stops.map((s) => s.p)).map((p) => Geo.pos(p));
     if (pts.length > 1) L.polyline(pts, { color: "#cba6f7", weight: 2.5, opacity: 0.55, pane: "zones", interactive: false }).addTo(g);
+    if (exit) {
+        const tail = [Geo.pos(stops[stops.length - 1].p), Geo.pos(exit.p)];
+        L.polyline(tail, { color: "#a6e3a1", weight: 2.2, opacity: 0.65, dashArray: "6 6", pane: "zones", interactive: false }).addTo(g);
+    }
     stops.forEach((s, i) => {
         const icon = L.divIcon({ className: "", html: `<div class="rnum">${i + 1}</div>`, iconSize: [18, 18], iconAnchor: [9, 26] });
         L.marker(Geo.pos(s.p), { icon, pane: "target", interactive: false, keyboard: false }).addTo(g);
@@ -1819,7 +1883,7 @@ function drawRoute() {
 function renderPlan() {
     const box = $("#raidPlan");
     if (!box) return;
-    const { stops, total } = raidPlan();
+    const { stops, total, exit } = raidPlan();
     if (!stops.length) return (box.innerHTML = "");
     const tgt = S.st.target;
     // what to take in for the quests on this route: items to plant or mark, and keys
@@ -1834,8 +1898,13 @@ function renderPlan() {
         for (const k of t.keys || []) if (k.map === S.mapId) for (const id of k.keys || []) bring.add(id);
     }
     const chips = [...bring].map((id) => `<button data-item="${id}"><img src="${itemIcon(id)}" alt="">${esc(itemShort(id) || itemName(id))}</button>`).join("");
+    const fullDist = total + (exit ? exit.leg : 0);
+    const fmtD = (d) => (d >= 1000 ? (d / 1000).toFixed(1) + " km" : Math.round(d) + " m");
+    const exitRow = exit
+        ? `<div class="prow exit ${tgt && tgt.exit && tgt.p[0] === exit.p[0] && tgt.p[2] === exit.p[2] ? "on" : ""}" data-exit="1"><span class="rnum">E</span><div class="nn"><span>${esc(exit.name)}</span><small>Nearest open extract</small></div><b>${Math.round(exit.leg)} m</b></div>`
+        : "";
     box.innerHTML =
-        `<div class="dh">Raid plan · ${stops.length}${total >= 1 ? " · " + (total >= 1000 ? (total / 1000).toFixed(1) + " km" : Math.round(total) + " m") : ""}</div>` +
+        `<div class="dh">Raid plan · ${stops.length}${fullDist >= 1 ? " · " + fmtD(fullDist) : ""}</div>` +
         (chips ? `<div class="dl">Bring</div><div class="chips">${chips}</div>` : "") +
         stops
             .map((s, i) => {
@@ -1846,10 +1915,17 @@ function renderPlan() {
                     s.leg !== null ? `<b>${Math.round(s.leg)} m</b>` : ""
                 }</div>`;
             })
-            .join("");
+            .join("") +
+        exitRow;
     box.onclick = (e) => {
         const it = e.target.closest("[data-item]");
         if (it) return openItem(it.dataset.item);
+        if (e.target.closest("[data-exit]")) {
+            const ex = raidPlan().exit;
+            if (ex) setTarget({ map: S.mapId, p: ex.p, label: ex.name, exit: true });
+            renderPlan();
+            return;
+        }
         const r = e.target.closest("[data-stop]");
         if (!r) return;
         const s = raidPlan().stops[Number(r.dataset.stop)];
@@ -1890,6 +1966,7 @@ function runItemSearch() {
     const q = S.itemQuery.trim().toLowerCase();
     const box = $("#itemHits");
     if (S.groups.hits) S.groups.hits.clearLayers();
+    S.dimmables = S.dimmables.filter((r) => !r.hit);
     if (!S.data || q.length < 2) {
         box.innerHTML = "";
         return;
@@ -1904,7 +1981,7 @@ function runItemSearch() {
     }
     const hits = [...byItem.entries()].sort((a, b) => b[1].length - a[1].length);
     if (!hits.length) {
-        box.innerHTML = `<div class="empty">No loose spawns on ${esc(S.data.name)}</div>`;
+        box.innerHTML = `<div class="empty">No loose spawns</div>`;
         return;
     }
     const pick = S.itemPick && byItem.has(S.itemPick) ? S.itemPick : null;
@@ -1913,7 +1990,10 @@ function runItemSearch() {
         .map(([id, spots]) => `<div class="hit ${pick === id ? "on" : ""}" data-item="${id}"><img src="${itemIcon(id)}" alt=""><span>${esc(itemName(id))}</span><b>${spots.length}</b></div>`)
         .join("");
     const spots = new Set(pick ? byItem.get(pick) : hits.flatMap(([, s]) => s));
-    for (const l of spots) addMarker(S.groups.hits, l.p, "hit", "dot", 14, () => lootPopup(l));
+    for (const l of spots) {
+        const m = addMarker(S.groups.hits, l.p, "hit", "dot", 14, () => lootPopup(l));
+        m._dimRef.hit = true;
+    }
 }
 
 function fitHits() {
@@ -1956,13 +2036,33 @@ async function openItem(id) {
     $("#lookupResults").innerHTML = "";
     $("#neededBox").style.display = "none";
     $("#itemDetail").innerHTML = `<div class="empty">Loading…</div>`;
+    const seq = ++S.itemSeq;
     const it = await fetch(apiUrl("item", `&id=${encodeURIComponent(id)}`)).then((r) => r.json()).catch(() => null);
+    if (S.itemSeq !== seq) return;
     if (!it || it.error) {
-        $("#itemDetail").innerHTML = `<div class="empty">Can't load that item</div>`;
+        $("#itemDetail").innerHTML = `<div class="empty">Item unavailable</div>`;
         return;
     }
     S.item = it;
     renderItem();
+}
+
+function itemMetaHtml(it) {
+    const parts = [];
+    if (Array.isArray(it.ammo)) {
+        const [dmg, pen, admg, proj] = it.ammo;
+        const tiers = Logic.ammoTiers(pen);
+        const cells = tiers.map((lv, i) => `<i class="pen p${lv}" title="Class ${i + 1}">${i + 1}</i>`).join("");
+        parts.push(`<span class="ammo-bar"><b>${proj > 1 ? `${proj}×${dmg}` : dmg} DMG · ${pen} PEN${admg ? ` · ${admg}% AD` : ""}</b>${cells}</span>`);
+    }
+    if (Array.isArray(it.armor)) {
+        const [cls, dur] = it.armor;
+        parts.push(`<span class="stat-pill"><b>Class ${cls}</b>${dur ? ` · ${dur} dur` : ""}</span>`);
+    }
+    if (it.uses) {
+        parts.push(`<span class="stat-pill"><b>${it.uses}</b> uses</span>`);
+    }
+    return parts.length ? `<div class="meta-strip">${parts.join("")}</div>` : "";
 }
 
 const MONEY = { "5449016a4bdc2d6f028b456f": "₽", "5696686a4bdc2da3298b456a": "$", "569668774bdc2da2298b4568": "€" };
@@ -1996,9 +2096,16 @@ function renderItem() {
     const loose = it.loose.map((l) => `<div class="irow" data-loose="${l.map}"><span>${esc(l.mapName)}</span><small>${l.spots} spot${l.spots === 1 ? "" : "s"}</small><button class="go">Show</button></div>`).join("");
     const need = it.quests.filter((q) => q.type !== "key" && !q.any && st(q.task) !== "done" && st(q.task) !== "failed").reduce((a, q) => a + (q.count || 1), 0) + it.hideout.filter((h) => (built[h.station] || 0) < h.level).reduce((a, h) => a + h.count, 0);
     const sec = (title, rows) => (rows ? `<div class="dh">${title}</div>${rows}` : "");
+    const flea = it.avg || it.low || 0;
+    const tr = Array.isArray(it.trader) && it.trader[1] ? it.trader : null;
+    const trName = tr ? (S.overview && (S.overview.traders[tr[0]] || {}).name) || "Trader" : "";
+    const advice = Logic.sellAdvice(flea, tr ? tr[1] : 0, it.base);
     $("#itemDetail").innerHTML = `<div class="itemhead"><img src="${itemIcon(it.id)}" alt=""><div><h3>${esc(it.name)}</h3><small>${esc(it.short)}${it.size ? ` · ${it.size[0]}×${it.size[1]}` : ""}</small></div></div>
-      <div class="prices">${it.avg ? `<div><small>Flea 24 h</small><b>${rub(it.avg)}</b></div>` : ""}${it.low ? `<div><small>Last low</small><b>${rub(it.low)}</b></div>` : ""}${it.base ? `<div><small>Base</small><b>${rub(it.base)}</b></div>` : ""}</div>
-      <div class="row"><span>You have</span>${haveStepper(it.id, need)}</div>
+      ${itemMetaHtml(it)}
+      <div class="prices">${it.avg ? `<div><small>Flea 24 h${advice && advice.fee ? ` (net ${rub(advice.fleaNet)})` : ""}</small><b>${rub(it.avg)}</b></div>` : ""}${
+          tr ? `<div><small>${esc(trName)}${advice && advice.best === "trader" ? " · Best" : ""}</small><b>${rub(tr[1])}</b></div>` : it.low ? `<div><small>Last low</small><b>${rub(it.low)}</b></div>` : ""
+      }${it.base ? `<div><small>Base</small><b>${rub(it.base)}</b></div>` : ""}</div>
+      <div class="row"><span>Stash</span>${haveStepper(it.id, need)}</div>
       ${sec("Quests", qrows)}${sec("Hideout", hrows)}${sec("Reward from", rrows)}${sec("Opens", opens)}${sec("Loose spawns", loose)}
       ${it.wiki ? `<div class="acts"><button data-wiki="${esc(it.wiki)}">Wiki</button></div>` : ""}`;
 }
@@ -2024,14 +2131,14 @@ async function showLoose(mapId) {
 
 function renderNeeded() {
     if (OVERLAY || !S.overview) return;
-    const n = Logic.needed(S.overview, S.quests.states, S.st);
+    const n = Logic.needed(S.overview, trackedStates(), S.st);
     const row = (e) => {
         const have = S.st.have[e.id] || 0;
         return `<div class="nrow ${!MONEY[e.id] && have >= e.need ? "met" : ""}"><img src="${itemIcon(e.id)}" alt="" data-item="${e.id}" loading="lazy"><div class="nn" data-item="${e.id}"><span>${esc(itemName(e.id))}${e.any ? ` <span class="opt">or ${e.any - 1} more</span>` : ""}${e.fir ? ' <span class="fir">FIR</span>' : ""}</span><small>${esc(e.from.slice(0, 2).join(", "))}${e.from.length > 2 ? ` +${e.from.length - 2}` : ""}</small></div>${haveStepper(e.id, e.need)}</div>`;
     };
     const sec = (title, list) => (list.length ? `<div class="dh">${title} · ${list.length}</div>` + list.map(row).join("") : "");
-    const html = sec("Bring into raid", n.bring) + sec("Hand in", n.handIn) + sec("Hideout next", n.hideout);
-    $("#neededBox").innerHTML = html || `<div class="empty">Nothing needed for active quests</div>`;
+    const html = sec("Bring", n.bring) + sec("Hand in", n.handIn) + sec("Hideout next", n.hideout);
+    $("#neededBox").innerHTML = html || `<div class="empty">Nothing needed</div>`;
     // loot dots ring what you still need: redraw them when that changes
     const key = [...neededIds().keys()].sort().join();
     if (S.map && S.data && S.needKey !== undefined && key !== S.needKey) drawLoot();
@@ -2124,12 +2231,12 @@ function renderJournal() {
                   return `<div class="raid"><div class="top"><b>${esc(m ? m.name : "Raid")}</b><small>${esc(fmtTime(r.started || r.loaded))}${len ? " · " + len : ""}</small></div>${qs ? `<div class="qs">${qs}</div>` : ""}</div>`;
               })
               .join("")
-        : `<div class="empty">No raids logged yet</div>`;
+        : `<div class="empty">No raids</div>`;
     const qev = j.entries.filter((e) => e.k === "quest").reverse().slice(0, 150);
     html += `<div class="dh">Quest log</div>`;
     html += qev.length
         ? qev.map((e) => `<div class="irow" data-quest="${esc(e.id)}"><span class="dotst ${e.status === 12 ? "done" : e.status === 11 ? "failed" : "active"}"></span><span>${esc((S.taskById[e.id] || {}).name || e.id)}</span><small>${word[e.status] || ""} · ${esc(fmtTime(e.at))}</small></div>`).join("")
-        : `<div class="empty">No quest messages yet</div>`;
+        : `<div class="empty">No quest messages</div>`;
     $("#journal").innerHTML = html;
 }
 
@@ -2145,7 +2252,12 @@ function fmtTime(s) {
 /* ---------- raid summary ---------- */
 
 function onRaidEnd(r) {
-    S.raid = { state: "menu" };
+    const ended = (r && (r.ended || (r.record && r.record.ended))) || null;
+    S.raid = ended ? { state: "menu", ended } : { state: "menu" };
+    drawPlayer();
+    renderFloors();
+    renderDistances();
+    drawRoute();
     renderStatus();
     S.journey = null;
     if (OVERLAY || !S.prefs.summary || !S.overview) return;
@@ -2237,30 +2349,36 @@ function onHotkey(name) {
 let prefsTimer = null;
 // Price check: the item a right-click in the game read, shown on this screen.
 // "Keep": the quests and hideout levels that still take this item, the running ones first.
-function keepHtml(keep) {
+function keepHtml(keep, id) {
     if (!keep) return "";
     const rs = keep.reasons.slice(0, 4);
     const more = keep.reasons.length - rs.length;
+    const totalNeed = keep.reasons.reduce((a, r) => a + (r.n || 1), 0);
+    const have = S.st.have[id] || 0;
+    const counter = `<span class="keep-have"><b>${have}/${totalNeed}</b><button data-keep-add="${id}" title="Add 1 to stash">+1</button></span>`;
     return `<div class="keepbar"><b>Keep</b>${rs
         .map((r) => `<span class="${r.now ? "now" : ""}">${esc(r.what)}${r.n > 1 ? " × " + r.n.toLocaleString() : ""}${r.fir ? ' <i class="fir">FIR</i>' : ""}</span>`)
-        .join("")}${more > 0 ? `<span>+${more} more</span>` : ""}</div>`;
+        .join("")}${more > 0 ? `<span>+${more} more</span>` : ""}${counter}</div>`;
 }
 
 // The core read the screen around a right-click in the game and matched the item there.
 function onPriceRead(it) {
     if (OVERLAY || !it || !it.id) return;
+    S.lastPrice = it;
     const id = it.id;
     const flea = it.avg || it.low || null;
     const slots = it.size ? (it.size[0] || 1) * (it.size[1] || 1) : 1;
     const tr = it.trader && it.trader[1] ? it.trader : null;
     const trader = tr ? it.traderName || (S.overview && (S.overview.traders[tr[0]] || {}).name) || "" : "";
-    const keep = S.overview ? Logic.keepList(S.overview, trackedStates(), S.st, MONEY).get(id) : null;
+    const keep = S.overview ? Logic.keepList(S.overview, trackedStates(), S.st, MONEY, profile()).get(id) : null;
+    const advice = Logic.sellAdvice(flea || 0, tr ? tr[1] : 0, it.base);
+    const verdict = advice && tr && advice.best === "trader" ? `<span class="verdict">Sell ${esc(trader || "trader")}</span>` : "";
     const box = $("#priceCard");
     box.classList.toggle("keep", !!keep);
     box.classList.toggle("now", !!(keep && keep.reasons.some((r) => r.now)));
-    box.innerHTML = `${keepHtml(keep)}<img src="${itemIcon(id)}" alt=""><div class="nn"><b>${esc(it.name)}</b><span>${flea ? `Flea <b>${rub(flea)}</b>${slots > 1 ? ` · ${rub(Math.round(flea / slots))}/slot` : ""}` : "No flea price"}</span>${
-        tr ? `<span>${esc(trader)} <b>${rub(tr[1])}</b></span>` : ""
-    }</div><button class="x" data-close="1">×</button>`;
+    box.innerHTML = `${keepHtml(keep, id)}<img src="${itemIcon(id)}" alt=""><div class="nn"><b>${esc(it.name)}</b><span>${
+        flea ? `Flea <b>${rub(flea)}</b>${advice && advice.fee ? ` (net ${rub(advice.fleaNet)})` : ""}${slots > 1 ? ` · ${rub(Math.round(flea / slots))}/slot` : ""}` : "No flea price"
+    }</span>${tr ? `<span>${esc(trader)} <b>${rub(tr[1])}</b>${verdict}</span>` : ""}${itemMetaHtml(it)}</div><button class="x" data-close="1" title="Dismiss">×</button>`;
     box.dataset.item = id;
     box.classList.remove("hidden");
     clearTimeout(S.priceTimer);
@@ -2291,6 +2409,12 @@ function applyPrefsToUI() {
     const row = (k, v) => `<dt>${k}</dt><dd class="${v ? "" : "bad"}">${esc(v || "Not found")}</dd>`;
     p.innerHTML = row("Screenshots", S.status.screenshots) + row("Game logs", S.status.logs) + `<dt>Version</dt><dd>${esc(S.status.version || "")}</dd>`;
     $("#hotkeys").innerHTML = (S.status.hotkeys || []).map(([n, k]) => `<dt>${esc(HOTKEY_NAMES[n] || n)}</dt><dd>${esc(k)}</dd>`).join("");
+}
+
+function updateOverlayEditHint() {
+    const lockKey = ((S.status.hotkeys || []).find(([n]) => n === "lock") || [])[1] || "Ctrl+Alt+L";
+    const elEdit = $("#ovEdit");
+    if (elEdit) elEdit.textContent = `Drag to move · ${lockKey} to lock`;
 }
 
 function showTab(tab) {
@@ -2428,6 +2552,10 @@ function wire() {
         e.preventDefault();
         countObjective(cnt.dataset.count, Number(cnt.dataset.max), -1);
     });
+    $("#nextRaid").addEventListener("click", (e) => {
+        const r = e.target.closest("[data-go-map]");
+        if (r && r.dataset.goMap !== S.mapId) selectMap(r.dataset.goMap);
+    });
     $("#questList").addEventListener("click", (e) => {
         const more = e.target.closest("[data-menu]");
         if (more) {
@@ -2435,6 +2563,8 @@ function wire() {
             openMenu(more.dataset.menu, e.clientX, e.clientY);
             return;
         }
+        const jm = e.target.closest("[data-qmap]");
+        if (jm) return showQuestMap(jm.dataset.qmap);
         const tr = e.target.closest("[data-track]");
         if (tr) return toggleTrack(tr.dataset.track);
         const name = e.target.closest(".name");
@@ -2580,6 +2710,13 @@ function wire() {
     $("#questRead").addEventListener("change", (e) => send({ cmd: "questRead", on: e.target.checked }));
     $("#priceCard").addEventListener("click", (e) => {
         const box = $("#priceCard");
+        const add = e.target.closest("[data-keep-add]");
+        if (add) {
+            e.stopPropagation();
+            stepHave(add.dataset.keepAdd, 1);
+            if (S.lastPrice && S.lastPrice.id === add.dataset.keepAdd) onPriceRead(S.lastPrice);
+            return;
+        }
         if (e.target.closest("[data-close]")) return box.classList.add("hidden");
         if (box.dataset.item) openItem(box.dataset.item);
     });
@@ -2615,24 +2752,45 @@ function wire() {
                 return;
             }
         }
-        if (e.target.matches("input, select")) return;
-        if (e.key === "f" || e.key === "F") findMe();
-        if (e.key === "n" || e.key === "N") cycleTarget();
+        if (e.target.matches("input, select, textarea")) return;
         if (e.key === "Escape") {
             closeMenu();
             $("#modal").classList.add("hidden");
+            $("#priceCard").classList.add("hidden");
             if (S.selTask) selectTask(S.selTask);
+            return;
+        }
+        if (e.ctrlKey || e.altKey || e.metaKey) return;
+        if (e.key === "f" || e.key === "F") findMe();
+        if (e.key === "n" || e.key === "N") cycleTarget();
+        if (e.key >= "1" && e.key <= "5") {
+            const tab = ["quests", "layers", "items", "hideout", "journal"][Number(e.key) - 1];
+            if (!S.prefs.panel) $("#panelBtn").click();
+            showTab(tab);
+            savePrefs();
+        }
+        if (e.key === "[" || e.key === "]") {
+            const layers = (S.def && S.def.layers) || [];
+            if (!layers.length) return;
+            const order = ["auto", "ground", ...layers.map((l) => l.name)];
+            const idx = Math.max(0, order.indexOf(S.floor));
+            const next = (idx + (e.key === "]" ? 1 : order.length - 1)) % order.length;
+            S.floor = order[next];
+            applyFloor();
         }
     });
 }
 
 function findMe() {
-    if (!S.fix) return toast("No position yet: press your screenshot key in raid");
-    if (S.gameMap && S.gameMap !== S.mapId) {
-        selectMap(S.gameMap);
-        return;
+    const f = fixHere();
+    if (!f) {
+        if (S.fix && S.gameMap && S.gameMap !== S.mapId && Logic.fixCurrent(S.fix, S.raid, Date.now())) {
+            selectMap(S.gameMap);
+            return;
+        }
+        return toast("No position");
     }
-    if (S.map) S.map.flyTo(Geo.pos(S.fix.p), Math.max(S.map.getZoom(), S.def.maxZoom - 1), { duration: 0.5 });
+    if (S.map) S.map.flyTo(Geo.pos(f.p), Math.max(S.map.getZoom(), S.def.maxZoom - 1), { duration: 0.5 });
     if (S.player) setTimeout(() => S.player && S.player.openPopup(), 550);
 }
 

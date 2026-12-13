@@ -97,7 +97,7 @@ pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: 
         // SAFETY: COM for this thread, for the recognizer.
         unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0) };
         let engine = windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().ok();
-        let mut last = Instant::now() - Duration::from_secs(10);
+        let mut last: Option<Instant> = None;
         while let Ok(mut at) = rx.recv() {
             // the screen settles: wait until clicks stop for 0.5 s
             loop {
@@ -107,7 +107,7 @@ pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: 
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             }
-            if last.elapsed() < Duration::from_millis(1500)
+            if last.is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
                 || !enabled.load(Ordering::Relaxed)
                 || in_raid.load(Ordering::Relaxed)
                 || !crate::game_in_front()
@@ -115,7 +115,7 @@ pub fn start_tasks(enabled: Arc<AtomicBool>, in_raid: Arc<AtomicBool>, on_read: 
             {
                 continue;
             }
-            last = Instant::now();
+            last = Some(Instant::now());
             let Some(eng) = engine.as_ref() else { continue };
             let Some((ml, mt, mr, mb)) = monitor_at(at.0, at.1) else { continue };
             let (w, h) = (mr - ml, mb - mt);
@@ -361,10 +361,11 @@ pub fn loose(n: &str) -> String {
 impl Index {
     pub fn add(&mut self, id: &str, name: &str, short: &str, size: (i32, i32)) {
         let n = norm(name);
-        if n.len() >= 4 && !self.full.contains_key(&n) {
+        let n_chars = n.chars().count();
+        if n_chars >= 4 && !self.full.contains_key(&n) {
             self.full.insert(n.clone(), id.to_string());
             self.full_loose.entry(loose(&n)).or_insert_with(|| id.to_string());
-            self.by_len.entry(n.chars().count()).or_default().push(n);
+            self.by_len.entry(n_chars).or_default().push(n);
         }
         let s = norm(short);
         if !s.is_empty() {
@@ -424,7 +425,7 @@ pub fn find(lines: &[Line], cell: f32, ix: &Index) -> Option<String> {
         let ws = &line.words;
         for i in 0..ws.len() {
             let mut text = String::new();
-            for j in i..ws.len().min(i + 8) {
+            for j in i..ws.len().min(i + 14) {
                 text.push_str(&ws[j].text);
                 let n = norm(&text);
                 if n.is_empty() {
@@ -549,5 +550,20 @@ mod tests {
         assert_eq!(big.len(), 4 * 2 * 4);
         assert_eq!(&big[0..8], &[1, 2, 3, 4, 1, 2, 3, 4]);
         assert_eq!(&big[16..24], &[1, 2, 3, 4, 1, 2, 3, 4], "second row repeats the first");
+    }
+
+    #[test]
+    fn long_item_names_past_eight_words_still_match() {
+        let c = cell_px(1440);
+        let mut ix = index();
+        let full = "Kalashnikov AK-74N 5.45x39 assault rifle with Zenit B-33 dust cover";
+        ix.add("aklong", full, "AK74N", (5, 2));
+        let ws: Vec<Word> = full
+            .split_whitespace()
+            .enumerate()
+            .map(|(i, t)| Word { text: t.to_string(), x: 12 + 30 * i as i32, y: 20, w: 28, h: 12 })
+            .collect();
+        let lines = vec![Line { text: full.into(), words: ws }];
+        assert_eq!(find(&lines, c, &ix).as_deref(), Some("aklong"));
     }
 }

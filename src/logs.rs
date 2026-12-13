@@ -73,14 +73,19 @@ impl Parser {
         for raw in complete.split('\n') {
             let line = raw.trim_end_matches('\r');
             if let Some((at, body)) = self.json.as_mut() {
-                body.push_str(line);
-                body.push('\n');
-                if line == "}" {
-                    let (at, body) = (at.clone(), std::mem::take(body));
+                if header_re().is_match(line) {
+                    // a truncated or malformed JSON block ended when the next log entry started
                     self.json = None;
-                    parse_message(&at, &body, out);
+                } else {
+                    body.push_str(line);
+                    body.push('\n');
+                    if line == "}" {
+                        let (at, body) = (at.clone(), std::mem::take(body));
+                        self.json = None;
+                        parse_message(&at, &body, out);
+                    }
+                    continue;
                 }
-                continue;
             }
             let Some(caps) = header_re().captures(line) else { continue };
             let at = caps[1].to_string();
@@ -291,7 +296,6 @@ pub fn follow(logs: PathBuf, tx: Sender<Batch>) {
                     if current.as_ref() != Some(&newest) {
                         current = Some(newest);
                         tail = FolderTail::default();
-                        mode = "regular".into();
                         opened = true;
                     }
                 }
@@ -404,5 +408,15 @@ mod tests {
         assert!(is_tracked("2026.12.10_18-50-12_1.3.5.1.48982 push-notifications_000.log"));
         assert!(!is_tracked("2026.12.10_18-50-12_1.3.5.1.48982 output_000.log"));
         assert!(!is_tracked("2026.12.10_18-50-12_1.3.5.1.48982 backend_000.log"));
+    }
+
+    #[test]
+    fn malformed_json_recovers_on_next_log_header() {
+        let text = "2026-11-30 22:14:41.161|1.3.5.1.48982|Info|push-notifications|Got notification | ChatMessageReceived\n\
+{\n  \"message\": { \"truncated\": true\n\
+2026-11-30 22:15:00.000|1.3.5.1.48982|Info|application|GameStarted:71.47(11.56)\n";
+        let mut out = Vec::new();
+        Parser::default().feed(text, &mut out);
+        assert_eq!(out, vec![LogEvent::RaidStarted { at: "2026-11-30 22:15:00.000".into() }]);
     }
 }

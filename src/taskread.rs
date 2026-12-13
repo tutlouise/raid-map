@@ -119,8 +119,9 @@ pub fn progress(lines: &[Line], objectives: &[Objective], shot: Option<&Shot>) -
         let mut any = false;
         for o in objectives {
             let ot: Vec<char> = o.text.chars().collect();
-            // the line is the objective's text or its start; a few misread letters allowed
-            if ot.len() + 2 < t.len() || ot.first() != t.first() {
+            // the line is the objective's text or its start; allow a misread/prefixed first character
+            let first_ok = ot.first() == t.first() || ot.get(1) == t.first() || ot.first() == t.get(1);
+            if ot.len() + 2 < t.len() || !first_ok {
                 continue;
             }
             let start = &ot[..t.len().min(ot.len())];
@@ -217,5 +218,16 @@ mod tests {
         let (seen, matched) = progress(&lines, &objs, Some(&shot));
         assert_eq!(matched, 2);
         assert_eq!(seen, vec![Seen { id: "watch".into(), n: None, done: true }], "no tick by the second: nothing said of it");
+    }
+
+    #[test]
+    fn leading_ocr_noise_char_still_matches_objective() {
+        let lines = vec![
+            line(&[("oEliminate", 1300), ("Scavs", 1390), ("on", 1450), ("Customs", 1480)], 600),
+            line(&[("7/15", 2200)], 602),
+        ];
+        let (seen, matched) = progress(&lines, &objectives(), None);
+        assert_eq!(matched, 1);
+        assert_eq!(seen, vec![Seen { id: "scavs".into(), n: Some(7), done: false }]);
     }
 }
